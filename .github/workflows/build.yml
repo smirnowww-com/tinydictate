@@ -21,6 +21,9 @@ jobs:
             artifact: TinyDictate-Windows-x64.zip
 
     runs-on: ${{ matrix.os }}
+    # Из-за дефицита macOS-раннеров GitHub задачи иногда отменяются до старта.
+    # Не блокируем публикацию остальных артефактов и исходников.
+    continue-on-error: true
 
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +79,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            TinyDictate-macOS.zip
-            TinyDictate-Windows-x64.zip
+            TinyDictate-*.zip
             source-code.zip
