@@ -84,7 +84,7 @@ impl MicCapture {
 
         let channels = supported.channels() as usize;
         let rate = supported.sample_rate();
-        let stream_config: cpal::StreamConfig = supported.clone().into();
+        let stream_config: cpal::StreamConfig = supported.into();
         let err_fn = |e| eprintln!("Ошибка аудиопотока: {e}");
 
         macro_rules! build_stream {

@@ -1,7 +1,7 @@
 use crate::hotkey::{HotkeyController, PRESETS};
 use crate::inject::{
-    copy_to_clipboard, has_accessibility_permission, open_accessibility_settings,
-    paste_text_into_active_field, reveal_app_in_finder,
+    PasteError, copy_to_clipboard, foreground_app_id, has_accessibility_permission,
+    open_accessibility_settings, paste_text_into_active_field, reveal_app_in_finder,
 };
 use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
 use crate::worker::{WorkerCmd, WorkerEvent, spawn_worker};
@@ -64,13 +64,24 @@ pub struct TinyDictateApp {
     show_about: bool,
     paste_err_rx: mpsc::Receiver<String>,
     paste_err_tx: mpsc::Sender<String>,
+    hotkey_err: Option<String>,
+    focus_at_stop: Option<u64>,
+}
+
+impl Default for TinyDictateApp {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TinyDictateApp {
     pub fn new() -> Self {
         let (cmd_tx, ev_rx, _handle) = spawn_worker();
         let (paste_err_tx, paste_err_rx) = mpsc::channel();
-        let hotkey = HotkeyController::new(0).ok();
+        let (hotkey, hotkey_err) = match HotkeyController::new(0) {
+            Ok(hk) => (Some(hk), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
         let ready_files = models_ready();
         let model_state = if ready_files {
             let _ = cmd_tx.send(WorkerCmd::LoadModels);
@@ -105,16 +116,18 @@ impl TinyDictateApp {
             show_about: false,
             paste_err_rx,
             paste_err_tx,
+            hotkey_err,
+            focus_at_stop: None,
         }
     }
 
-    fn start_download(&mut self) {
+    fn start_download(&mut self, force: bool) {
         if self.model_state == ModelState::Downloading {
             return;
         }
         let (tx, rx) = mpsc::channel::<DownloadProgress>();
         thread::spawn(move || {
-            if let Err(e) = download_models(tx.clone()) {
+            if let Err(e) = download_models(tx.clone(), force) {
                 let _ = tx.send(DownloadProgress {
                     stage: "Ошибка загрузки".to_string(),
                     file_bytes: 0,
@@ -165,6 +178,9 @@ impl TinyDictateApp {
             return;
         }
         self.stop_via_hotkey = via_hotkey;
+        // Запоминаем процесс, в фокусе которого закончили диктовать. Если за время
+        // финального распознавания пользователь переключится в другое окно, вставлять туда не будем.
+        self.focus_at_stop = if via_hotkey { foreground_app_id() } else { None };
         self.finishing = true;
         let _ = self.cmd_tx.send(WorkerCmd::StopRecording);
     }
@@ -218,39 +234,52 @@ impl TinyDictateApp {
                 WorkerEvent::DictationFinished { text } => {
                     self.recording = false;
                     self.finishing = false;
-                    if !text.trim().is_empty() {
-                        self.last_text = text.clone();
-                    }
-                    if self.auto_paste && !text.trim().is_empty() {
-                        if self.stop_via_hotkey {
-                            let err_tx = self.paste_err_tx.clone();
-                            thread::spawn(move || {
-                                thread::sleep(Duration::from_millis(120));
-                                if let Err(e) = paste_text_into_active_field(&text) {
-                                    let _ = err_tx.send(format!("Ошибка авто-вставки: {e:#}. Текст сохранён в результате — скопируйте кнопкой."));
+                    // Очищаем черновик live_text и сохраняем именно финальный текст —
+                    // чтобы в окне и при копировании показывалось одно и то же.
+                    self.live_text.clear();
+                    self.last_text = text.clone();
+
+                    if text.trim().is_empty() {
+                        self.status_note =
+                            "Речь не распознана (тишина или слишком короткая фраза).".to_string();
+                    } else if self.auto_paste && self.stop_via_hotkey {
+                        let expected_focus = self.focus_at_stop;
+                        let err_tx = self.paste_err_tx.clone();
+                        let fallback_text = text.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(80));
+                            if let Err(e) = paste_text_into_active_field(&text, expected_focus) {
+                                match e {
+                                    PasteError::ClipboardNotTouched(msg) => {
+                                        let _ = err_tx.send(format!(
+                                            "{msg} Финальный текст лежит в поле «Последний результат» — нажмите «Копировать результат»."
+                                        ));
+                                    }
+                                    PasteError::Failed(msg) => {
+                                        let extra = match copy_to_clipboard(&fallback_text) {
+                                            Ok(()) => "Текст уже скопирован в буфер обмена — нажмите Ctrl+V / Cmd+V вручную в нужном поле.".to_string(),
+                                            Err(_) => "Текст сохранён в «Последнем результате» — скопируйте его кнопкой.".to_string(),
+                                        };
+                                        let _ = err_tx.send(format!("Авто-вставка отменена: {msg}. {extra}"));
+                                    }
                                 }
-                            });
-                        } else {
-                            match copy_to_clipboard(&text) {
-                                Ok(()) => {
-                                    self.status_note =
-                                        "Готово: текст уже в буфере обмена — кликните в нужное поле и нажмите Cmd+V (или кнопку «Вставить через 3 с»)."
-                                            .to_string();
-                                }
-                                Err(e) => self.status_note = format!("Текст распознан, но в буфер не скопировался: {e}"),
                             }
-                        }
-                    } else if !self.auto_paste && !text.trim().is_empty() {
+                        });
+                    } else if !self.auto_paste {
                         match copy_to_clipboard(&text) {
                             Ok(()) => {
                                 self.status_note =
-                                    "Готово: текст скопирован в буфер обмена. Перейдите в нужное поле и нажмите Cmd+V."
+                                    "Готово: текст скопирован в буфер обмена. Кликните в нужное поле и нажмите Ctrl+V / Cmd+V."
                                         .to_string();
                             }
                             Err(e) => {
                                 self.status_note = format!("Распознано, но не скопировалось в буфер: {e}");
                             }
                         }
+                    } else {
+                        self.status_note =
+                            "Текст готов. Нажмите «Вставить в поле (через 3 с)» и кликните в нужное место."
+                                .to_string();
                     }
                 }
                 WorkerEvent::Error(e) => {
@@ -269,21 +298,28 @@ impl TinyDictateApp {
         if let Some(hk) = &self.hotkey {
             for state in hk.poll_states() {
                 let now = Instant::now();
-                if now.duration_since(self.last_toggle) < Duration::from_millis(300) {
-                    continue;
-                }
                 if self.push_to_talk {
                     match state {
                         HotKeyState::Pressed => {
-                            self.last_toggle = now;
-                            self.start_recording(true);
+                            // Защита только от повторных Pressed при удержании клавиши.
+                            if now.duration_since(self.last_toggle) >= Duration::from_millis(150) {
+                                self.last_toggle = now;
+                                self.start_recording(true);
+                            }
                         }
                         HotKeyState::Released => {
-                            self.last_toggle = now;
-                            self.stop_recording(true);
+                            // Отпускание НЕ фильтруем по времени: короткий клик (<300 мс)
+                            // обязан остановить запись, иначе микрофон останется включённым.
+                            if self.recording && !self.finishing {
+                                self.last_toggle = now;
+                                self.stop_recording(true);
+                            }
                         }
                     }
                 } else if state == HotKeyState::Pressed {
+                    if now.duration_since(self.last_toggle) < Duration::from_millis(350) {
+                        continue;
+                    }
                     self.last_toggle = now;
                     if self.recording && !self.finishing {
                         self.stop_recording(true);
@@ -322,7 +358,7 @@ impl TinyDictateApp {
                         );
                         ui.label("Лицензия моделей: GPL-3.0.");
                         if ui.button("⬇ Скачать модели (36 МБ)").clicked() {
-                            self.start_download();
+                            self.start_download(false);
                         }
                         ui.hyperlink_to("Страница моделей на HuggingFace", HF_PAGE_URL);
                     }
@@ -340,8 +376,8 @@ impl TinyDictateApp {
                     }
                     ModelState::Error(e) => {
                         ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка: {e}"));
-                        if ui.button("Повторить скачивание").clicked() {
-                            self.start_download();
+                        if ui.button("Перекачать модели заново (если файлы повреждены)").clicked() {
+                            self.start_download(true);
                         }
                     }
                 }
@@ -368,16 +404,43 @@ impl TinyDictateApp {
                         .show_ui(ui, |ui| {
                             for (i, p) in PRESETS.iter().enumerate() {
                                 if ui.selectable_label(self.hotkey_idx == i, p.label).clicked() {
-                                    self.hotkey_idx = i;
-                                    if let Some(hk) = self.hotkey.as_mut() {
-                                        if let Err(e) = hk.set_preset(i) {
-                                            self.status_note = format!("Горячая клавиша: {e}");
+                                    if self.hotkey.is_none() {
+                                        // Стартовая регистрация не удалась — пробуем создать контроллер заново.
+                                        match HotkeyController::new(i) {
+                                            Ok(hk) => {
+                                                self.hotkey = Some(hk);
+                                                self.hotkey_idx = i;
+                                                self.hotkey_err = None;
+                                            }
+                                            Err(e) => {
+                                                self.hotkey_err = Some(format!(
+                                                    "Клавиша «{}» недоступна: {e}. Выберите другую клавишу.",
+                                                    p.label
+                                                ));
+                                            }
+                                        }
+                                    } else if let Some(hk) = self.hotkey.as_mut() {
+                                        match hk.set_preset(i) {
+                                            Ok(()) => {
+                                                self.hotkey_idx = i;
+                                                self.hotkey_err = None;
+                                            }
+                                            Err(e) => {
+                                                self.hotkey_err = Some(format!(
+                                                    "Не переключилось на «{}»: {e} — оставлена предыдущая клавиша.",
+                                                    p.label
+                                                ));
+                                            }
                                         }
                                     }
                                 }
                             }
                         });
                 });
+
+                if let Some(err) = &self.hotkey_err {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                }
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
@@ -415,7 +478,7 @@ impl TinyDictateApp {
             });
 
             ui.add_space(6.0);
-            let current = if !self.live_text.is_empty() {
+            let current = if self.recording || self.finishing {
                 &self.live_text
             } else {
                 &self.last_text
@@ -444,8 +507,8 @@ impl TinyDictateApp {
                     let err_tx = self.paste_err_tx.clone();
                     thread::spawn(move || {
                         thread::sleep(Duration::from_secs(3));
-                        if let Err(e) = paste_text_into_active_field(&text) {
-                            let _ = err_tx.send(format!("Ошибка вставки: {e:#}"));
+                        if let Err(e) = paste_text_into_active_field(&text, None) {
+                            let _ = err_tx.send(format!("Ошибка вставки: {e}"));
                         }
                     });
                     self.status_note =
@@ -528,7 +591,7 @@ impl TinyDictateApp {
                 .open(&mut self.show_about)
                 .default_size([680.0, 520.0])
                 .show(&ctx, |ui| {
-                    ui.heading("TinyDictate 0.1.0");
+                    ui.heading(format!("TinyDictate {}", env!("CARGO_PKG_VERSION")));
                     ui.label("Программа поставляется без каких-либо гарантий (as is) в соответствии с GPL-3.0.");
                     ui.add_space(6.0);
                     ui.label("Лицензия приложения и движка: GPL-3.0-or-later.");

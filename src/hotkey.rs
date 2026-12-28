@@ -39,12 +39,12 @@ impl HotkeyController {
         if hk.id() == self.current_id {
             return Ok(());
         }
-        self.manager
-            .unregister(self.current)
-            .map_err(|e| anyhow::anyhow!("Unregister hotkey: {e}"))?;
+        // Сначала регистрируем новую клавишу: если она занята, старая продолжает работать.
         self.manager
             .register(hk)
-            .map_err(|e| anyhow::anyhow!("Register hotkey: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Не удалось зарегистрировать клавишу (возможно, занята другой программой): {e}"))?;
+        // Новая зарегистрирована — снимаем старую привязку.
+        let _ = self.manager.unregister(self.current);
         self.current = hk;
         self.current_id = hk.id();
         Ok(())

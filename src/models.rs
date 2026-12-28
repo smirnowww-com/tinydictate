@@ -15,6 +15,8 @@ struct ModelFile {
     raw_name: &'static str,
     /// Ожидаемый размер сжатого файла в байтах (для проверки полноты скачивания).
     expected_gz_bytes: u64,
+    /// Точный размер распакованной модели в байтах (защита от битых файлов на диске).
+    expected_raw_bytes: u64,
 }
 
 const FILES: &[ModelFile] = &[
@@ -22,18 +24,25 @@ const FILES: &[ModelFile] = &[
         gz_name: "en-ru-uk.tzf.gz",
         raw_name: "en-ru-uk.tzf",
         expected_gz_bytes: 33_400_935,
+        expected_raw_bytes: 38_257_705,
     },
     ModelFile {
         gz_name: "silero_vad.onnx.gz",
         raw_name: "silero_vad.onnx",
         expected_gz_bytes: 1_936_861,
+        expected_raw_bytes: 2_204_103,
     },
     ModelFile {
         gz_name: "tinypar.tpar.gz",
         raw_name: "tinypar.tpar",
         expected_gz_bytes: 714_826,
+        expected_raw_bytes: 809_036,
     },
 ];
+
+fn is_model_intact(path: &Path, expected_bytes: u64) -> bool {
+    path.metadata().map(|m| m.len() == expected_bytes).unwrap_or(false)
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelPaths {
@@ -59,11 +68,8 @@ pub fn model_paths() -> ModelPaths {
 }
 
 pub fn models_ready() -> bool {
-    let p = model_paths();
-    fn non_empty(path: &Path) -> bool {
-        path.metadata().map(|m| m.len() > 1024).unwrap_or(false)
-    }
-    non_empty(&p.asr) && non_empty(&p.vad)
+    let dir = models_dir();
+    FILES.iter().all(|mf| is_model_intact(&dir.join(mf.raw_name), mf.expected_raw_bytes))
 }
 
 pub struct DownloadProgress {
@@ -75,7 +81,10 @@ pub struct DownloadProgress {
     pub error: Option<String>,
 }
 
-pub fn download_models(ev_tx: mpsc::Sender<DownloadProgress>) -> Result<()> {
+/// Скачивает модели с HuggingFace. Если `force == false`, пропускает файлы,
+/// у которых размер на диске точно совпадает с эталонным; при `force == true`
+/// перекачивает всё заново (для кнопки «Повторить скачивание» после ошибки).
+pub fn download_models(ev_tx: mpsc::Sender<DownloadProgress>, force: bool) -> Result<()> {
     let dir = models_dir();
     fs::create_dir_all(&dir).context("Не удалось создать папку моделей")?;
 
@@ -90,7 +99,7 @@ pub fn download_models(ev_tx: mpsc::Sender<DownloadProgress>) -> Result<()> {
 
     for mf in FILES {
         let raw_path = dir.join(mf.raw_name);
-        if raw_path.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
+        if !force && is_model_intact(&raw_path, mf.expected_raw_bytes) {
             completed_before += mf.expected_gz_bytes;
             continue;
         }
@@ -142,12 +151,31 @@ pub fn download_models(ev_tx: mpsc::Sender<DownloadProgress>) -> Result<()> {
 
         send_progress(expected, &format!("Распаковка {}…", mf.raw_name), false);
         let raw_tmp = dir.join(format!("{}.tmp", mf.raw_name));
-        {
+        let unpack_result = (|| -> Result<()> {
             let gz_file = File::open(&gz_tmp)?;
             let mut decoder = GzDecoder::new(gz_file);
             let mut out = BufWriter::new(File::create(&raw_tmp)?);
             std::io::copy(&mut decoder, &mut out).context("Не удалось распаковать модель (.gz повреждён)")?;
             out.flush()?;
+            drop(out);
+            if !is_model_intact(&raw_tmp, mf.expected_raw_bytes) {
+                let got = raw_tmp.metadata().map(|m| m.len()).unwrap_or(0);
+                return Err(anyhow!(
+                    "Распакованный файл {} имеет размер {got} вместо ожидаемого {} — файл повреждён",
+                    mf.raw_name,
+                    mf.expected_raw_bytes
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = unpack_result {
+            let _ = fs::remove_file(&raw_tmp);
+            let _ = fs::remove_file(&gz_tmp);
+            return Err(e);
+        }
+        // На Windows rename поверх существующего файла может не пройти — удаляем старый заранее.
+        if raw_path.exists() {
+            fs::remove_file(&raw_path).context("Не удалось заменить повреждённый файл модели (закрыт другой программой?)")?;
         }
         fs::rename(&raw_tmp, &raw_path).context("Не удалось сохранить модель")?;
         let _ = fs::remove_file(&gz_tmp);
