@@ -29,11 +29,11 @@
 - `worker.rs`: фоновый поток, владеет `Option<Models>` и живёт всю сессию. `Session` создаётся **внутри** `run_live_session` (потому что ссылается на `&Models` — избегаем self-referential структур и лайфтаймов). Команды `StartRecording`, `StopRecording`, `LoadModels`; события `LiveText`, `DictationFinished` и др.
 - `audio.rs`: `cpal` захват микрофона, усреднение каналов в моно, `LinearResampler` с непрерывной фазой в `16_000` Гц `f32` (`TARGET_RATE`).
 - `text.rs`: `words_to_text` склеивает `Vec<Word>` из событий движка. Учитывает `Word.join` (`true` = писать слитно без пробела; переносы строк от `tinypar` приходят как слово `"\n\n"` с `join=true`, и следующее слово тоже имеет `join=true`).
-- `models.rs`: функция `models_dir()` = `dirs::data_local_dir() + TinyDictate/models`. На macOS это `~/Library/Application Support/TinyDictate/models/`, на Windows — `C:\Users\<имя>\AppData\Local\TinyDictate\models\` (именно `Local`, не Roaming). Скачивание в `.part`, проверка размера `.tgz`, распаковка во временный файл `.tmp` и атомарный `rename`.
-- `inject.rs`: вставка через буфер обмена `arboard` (сохраняет старый текст буфера, ставит новый, ждёт 180 мс, шлёт сочетание вставки, ждёт 400 мс и возвращает старый буфер).
+- `models.rs`: функция `models_dir()` = `dirs::data_local_dir() + TinyDictate/models`. На macOS это `~/Library/Application Support/TinyDictate/models/`, на Windows — `C:\Users\<имя>\AppData\Local\TinyDictate\models\` (именно `Local`, не Roaming). Скачивание в `.part`, проверка размера `.tgz` по `Content-Length`, распаковка во временный файл `.tmp` с проверкой точного `expected_raw_bytes` и атомарный `rename`. `models_ready()` проверяет точные размеры всех трёх файлов. `download_models(tx, force)`: при `force = false` пропускает целые файлы, при `force = true` перекачивает заново (кнопка «Перекачать модели» в `ModelState::Error`).
+- `inject.rs`: `paste_text_into_active_field(text, expected_focus) -> Result<(), PasteError>`. Вставка через буфер обмена `arboard`: сохраняет старый буфер (`Text` или `Image`), ставит наш текст, ждёт 120 мс, проверяет что фокусное окно (`foreground_app_id()`: на macOS PID `NSWorkspace.frontmostApplication` через FFI без новых разрешений, на Windows PID через `GetForegroundWindow`/`GetWindowThreadProcessId` из `windows-sys`) не сменилось, шлёт сочетание вставки, ждёт 400 мс и возвращает старый буфер (и при ошибке клавиш тоже!), но только если в буфере всё ещё наш текст (`restore_clipboard_if_ours`). Неизвестные форматы (файлы) не затираются — возвращается `PasteError::ClipboardNotTouched`, и `app.rs` не копирует в таком случае текст поверх буфера.
   - **macOS:** `Key::Meta` + `enigo.raw(9, Direction::Click)` — физический keycode `kVK_ANSI_V` = 9, работает и при русской раскладке.
   - **Windows:** `Key::Control` + `enigo.key(Key::V, Direction::Click)` (виртуальный код `VK_V`). **Никогда не передавать `enigo.raw(0x56)` на Windows** — там `raw()` принимает скан-код клавиши (`V` = `0x2F`), а не виртуальный код!
-- `hotkey.rs`: пресеты `F8`, `F9`, `F6`, `Ctrl+Alt+D`, `Ctrl+Alt+Space`. Намеренно избегаем `Ctrl+Shift` и `Alt+Shift` — в Windows они переключают раскладку клавиатуры.
+- `hotkey.rs`: пресеты `F8`, `F9`, `F6`, `Ctrl+Alt+D`, `Ctrl+Alt+Space`. Намеренно избегаем `Ctrl+Shift` и `Alt+Shift` — в Windows они переключают раскладку клавиатуры. `set_preset` сначала регистрирует новую клавишу, потом снимает старую (при занятой клавише старая продолжает работать). В `app.rs` ошибки регистрации показываются в `hotkey_err`; если контроллер на старте не создался (`None`), клик по выпадающему списку пробует `HotkeyController::new(i)` заново. В режиме push-to-talk `Released` не фильтруется дебаунсом — обрабатывается всегда.
 
 ## Команды (на Windows — в PowerShell или CMD)
 
@@ -59,9 +59,10 @@ CLI читает WAV через `hound` (в `src/worker.rs` функция `tran
 
 Проверено (macOS arm64, macOS 27.3):
 - Сборка `.app` скриптом `scripts/build-mac-app.sh` (ad-hoc подпись, `Info.plist` с `NSMicrophoneUsageDescription`, `CFBundleIdentifier com.tinydictate.app`).
-- `cargo test` — 4 теста зелёные.
+- `cargo test` — unit-тесты зелёные; `Cargo.toml` содержит `default-run = "tinydictate"` (команда `cargo run --release` работает однозначно).
 - CLI на синтезированной речи `say` (RU и EN) распознал текст слово в слово менее чем за 0,6 с.
 - GUI открывается без паники; модели подхватываются из локальной папки.
+- GitHub Actions: сборка Windows (`windows-latest`, `cargo build --release --locked --bin tinydictate`) **уже прошла успешно** и упаковала `TinyDictate-Windows-x64.zip` (проверено на теге v0.1.0). Маковская джоба на `macos-latest` провисела в очереди 15 минут и была отменена — в workflow закреплён раннер `macos-14` (arm64).
 
 **НЕ проверено (чек-лист для теста на Windows):**
 1. Компиляция на Windows (`cargo test`, `cargo build --release`). Сборка Windows через GitHub Actions уже настроена в `.github/workflows/build.yml` — проверить вкладку Actions и релизы: https://github.com/smirnowww-com/tinydictate/releases
