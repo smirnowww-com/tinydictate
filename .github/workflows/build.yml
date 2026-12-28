@@ -1,0 +1,81 @@
+name: Build TinyDictate (macOS & Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: TinyDictate-macOS.zip
+          - os: windows-latest
+            artifact: TinyDictate-Windows-x64.zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and package macOS .app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ./scripts/build-mac-app.sh
+          codesign --force --deep --sign - dist/TinyDictate.app
+          ditto -c -k --sequesterRsrc --keepParent dist/TinyDictate.app "dist/${{ matrix.artifact }}"
+
+      - name: Build and package Windows .exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin tinydictate
+          New-Item -ItemType Directory -Force -Path dist/win | Out-Null
+          Copy-Item target/release/tinydictate.exe dist/win/
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES.txt dist/win/
+          Compress-Archive -Path dist/win/* -DestinationPath "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create source-code.zip (GPL-3.0 Corresponding Source)
+        run: |
+          mkdir -p /tmp/srcpkg/TinyDictate-0.1.0
+          cp -R Cargo.toml Cargo.lock LICENSE THIRD-PARTY-NOTICES.txt README.md src scripts vendor /tmp/srcpkg/TinyDictate-0.1.0/
+          cd /tmp/srcpkg && zip -r "$GITHUB_WORKSPACE/source-code.zip" TinyDictate-0.1.0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Flatten artifacts
+        run: |
+          find dist -type f -name "*.zip" -exec cp {} . \;
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TinyDictate-macOS.zip
+            TinyDictate-Windows-x64.zip
+            source-code.zip

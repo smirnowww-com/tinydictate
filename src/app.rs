@@ -1,0 +1,562 @@
+use crate::hotkey::{HotkeyController, PRESETS};
+use crate::inject::{
+    copy_to_clipboard, has_accessibility_permission, open_accessibility_settings,
+    paste_text_into_active_field, reveal_app_in_finder,
+};
+use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
+use crate::worker::{WorkerCmd, WorkerEvent, spawn_worker};
+use eframe::egui;
+use global_hotkey::HotKeyState;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Ссылка на репозиторий с исходниками TinyDictate.
+/// Замените на адрес вашего репозитория сразу после его создания на GitHub.
+pub const PROJECT_SOURCE_URL: &str = "https://github.com/smirnowww-com/tinydictate";
+pub const UPSTREAM_REPO_URL: &str = "https://github.com/dkaraush/tinyasr";
+
+const LICENSE_TEXT: &str = include_str!("../LICENSE");
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
+
+const LANGS: &[(&str, &str)] = &[
+    ("Русский", "ru"),
+    ("English", "en"),
+    ("Украинский", "uk"),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+enum ModelState {
+    Missing,
+    Downloading,
+    LoadingIntoRam,
+    Ready,
+    Error(String),
+}
+
+pub struct TinyDictateApp {
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    ev_rx: mpsc::Receiver<WorkerEvent>,
+    dl_rx: Option<mpsc::Receiver<DownloadProgress>>,
+
+    model_state: ModelState,
+    dl_stage: String,
+    dl_fraction: f32,
+
+    lang_idx: usize,
+    hotkey_idx: usize,
+    push_to_talk: bool,
+    auto_paste: bool,
+    hotwords_text: String,
+    hotkey: Option<HotkeyController>,
+
+    recording: bool,
+    finishing: bool,
+    stop_via_hotkey: bool,
+    last_toggle: Instant,
+    live_text: String,
+    last_text: String,
+
+    status_note: String,
+    accessibility_ok: bool,
+    last_perm_check: Instant,
+    show_license: bool,
+    show_about: bool,
+    paste_err_rx: mpsc::Receiver<String>,
+    paste_err_tx: mpsc::Sender<String>,
+}
+
+impl TinyDictateApp {
+    pub fn new() -> Self {
+        let (cmd_tx, ev_rx, _handle) = spawn_worker();
+        let (paste_err_tx, paste_err_rx) = mpsc::channel();
+        let hotkey = HotkeyController::new(0).ok();
+        let ready_files = models_ready();
+        let model_state = if ready_files {
+            let _ = cmd_tx.send(WorkerCmd::LoadModels);
+            ModelState::LoadingIntoRam
+        } else {
+            ModelState::Missing
+        };
+
+        Self {
+            cmd_tx,
+            ev_rx,
+            dl_rx: None,
+            model_state,
+            dl_stage: String::new(),
+            dl_fraction: 0.0,
+            lang_idx: 0,
+            hotkey_idx: 0,
+            push_to_talk: false,
+            auto_paste: true,
+            hotwords_text: "pull request, commit, merge, Kubernetes, Docker, GitHub".to_string(),
+            hotkey,
+            recording: false,
+            finishing: false,
+            stop_via_hotkey: true,
+            last_toggle: Instant::now() - Duration::from_secs(2),
+            live_text: String::new(),
+            last_text: String::new(),
+            status_note: String::new(),
+            accessibility_ok: has_accessibility_permission(false),
+            last_perm_check: Instant::now(),
+            show_license: false,
+            show_about: false,
+            paste_err_rx,
+            paste_err_tx,
+        }
+    }
+
+    fn start_download(&mut self) {
+        if self.model_state == ModelState::Downloading {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<DownloadProgress>();
+        thread::spawn(move || {
+            if let Err(e) = download_models(tx.clone()) {
+                let _ = tx.send(DownloadProgress {
+                    stage: "Ошибка загрузки".to_string(),
+                    file_bytes: 0,
+                    file_total: 0,
+                    overall_fraction: 0.0,
+                    done: true,
+                    error: Some(format!("{e:#}")),
+                });
+            }
+        });
+        self.dl_rx = Some(rx);
+        self.dl_fraction = 0.0;
+        self.dl_stage = "Подключение к HuggingFace…".to_string();
+        self.model_state = ModelState::Downloading;
+    }
+
+    fn hotwords(&self) -> Vec<String> {
+        self.hotwords_text
+            .split([',', ';', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn start_recording(&mut self, via_hotkey: bool) {
+        if self.model_state != ModelState::Ready || self.recording || self.finishing {
+            return;
+        }
+        let lang = LANGS[self.lang_idx].1.to_string();
+        self.live_text.clear();
+        self.status_note.clear();
+        if self.cmd_tx
+            .send(WorkerCmd::StartRecording {
+                lang,
+                hotwords: self.hotwords(),
+            })
+            .is_ok()
+        {
+            // Флаг ставим сразу, чтобы UI мгновенно отреагировал.
+            self.recording = true;
+            self.finishing = false;
+            self.stop_via_hotkey = via_hotkey;
+        }
+    }
+
+    fn stop_recording(&mut self, via_hotkey: bool) {
+        if !self.recording {
+            return;
+        }
+        self.stop_via_hotkey = via_hotkey;
+        self.finishing = true;
+        let _ = self.cmd_tx.send(WorkerCmd::StopRecording);
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        // Прогресс скачивания моделей.
+        if let Some(rx) = &self.dl_rx {
+            let events: Vec<DownloadProgress> = rx.try_iter().collect();
+            for ev in events {
+                self.dl_stage = ev.stage;
+                self.dl_fraction = ev.overall_fraction;
+                if ev.done {
+                    self.dl_rx = None;
+                    if let Some(err) = ev.error {
+                        self.model_state = ModelState::Error(err);
+                    } else {
+                        self.model_state = ModelState::LoadingIntoRam;
+                        let _ = self.cmd_tx.send(WorkerCmd::LoadModels);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // События движка распознавания.
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            match ev {
+                WorkerEvent::ModelsLoading => {
+                    self.model_state = ModelState::LoadingIntoRam;
+                }
+                WorkerEvent::ModelsLoaded { .. } => {
+                    self.model_state = ModelState::Ready;
+                    self.status_note = "Модели загружены. Можно диктовать!".to_string();
+                }
+                WorkerEvent::ModelsError(e) => {
+                    self.model_state = ModelState::Error(e);
+                    self.recording = false;
+                    self.finishing = false;
+                }
+                WorkerEvent::RecordingStarted => {
+                    self.recording = true;
+                    self.finishing = false;
+                    self.live_text.clear();
+                }
+                WorkerEvent::LiveText { text } => {
+                    self.live_text = text;
+                }
+                WorkerEvent::Finishing => {
+                    self.finishing = true;
+                }
+                WorkerEvent::DictationFinished { text } => {
+                    self.recording = false;
+                    self.finishing = false;
+                    if !text.trim().is_empty() {
+                        self.last_text = text.clone();
+                    }
+                    if self.auto_paste && !text.trim().is_empty() {
+                        if self.stop_via_hotkey {
+                            let err_tx = self.paste_err_tx.clone();
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(120));
+                                if let Err(e) = paste_text_into_active_field(&text) {
+                                    let _ = err_tx.send(format!("Ошибка авто-вставки: {e:#}. Текст сохранён в результате — скопируйте кнопкой."));
+                                }
+                            });
+                        } else {
+                            match copy_to_clipboard(&text) {
+                                Ok(()) => {
+                                    self.status_note =
+                                        "Готово: текст уже в буфере обмена — кликните в нужное поле и нажмите Cmd+V (или кнопку «Вставить через 3 с»)."
+                                            .to_string();
+                                }
+                                Err(e) => self.status_note = format!("Текст распознан, но в буфер не скопировался: {e}"),
+                            }
+                        }
+                    } else if !self.auto_paste && !text.trim().is_empty() {
+                        match copy_to_clipboard(&text) {
+                            Ok(()) => {
+                                self.status_note =
+                                    "Готово: текст скопирован в буфер обмена. Перейдите в нужное поле и нажмите Cmd+V."
+                                        .to_string();
+                            }
+                            Err(e) => {
+                                self.status_note = format!("Распознано, но не скопировалось в буфер: {e}");
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::Error(e) => {
+                    self.status_note = e;
+                    self.recording = false;
+                    self.finishing = false;
+                }
+            }
+        }
+
+        for err in self.paste_err_rx.try_iter() {
+            self.status_note = err;
+        }
+
+        // Горячие клавиши.
+        if let Some(hk) = &self.hotkey {
+            for state in hk.poll_states() {
+                let now = Instant::now();
+                if now.duration_since(self.last_toggle) < Duration::from_millis(300) {
+                    continue;
+                }
+                if self.push_to_talk {
+                    match state {
+                        HotKeyState::Pressed => {
+                            self.last_toggle = now;
+                            self.start_recording(true);
+                        }
+                        HotKeyState::Released => {
+                            self.last_toggle = now;
+                            self.stop_recording(true);
+                        }
+                    }
+                } else if state == HotKeyState::Pressed {
+                    self.last_toggle = now;
+                    if self.recording && !self.finishing {
+                        self.stop_recording(true);
+                    } else if !self.recording {
+                        self.start_recording(true);
+                    }
+                }
+            }
+        }
+
+        // Периодическая проверка прав Accessibility на macOS.
+        if !self.accessibility_ok && self.last_perm_check.elapsed() > Duration::from_secs(2) {
+            self.accessibility_ok = has_accessibility_permission(false);
+            self.last_perm_check = Instant::now();
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(60));
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.heading("TinyDictate");
+            ui.label("Офлайн-диктовка в любое поле ввода. Движок tinyasr (GPL-3.0).");
+
+            ui.add_space(10.0);
+
+            // Статус моделей и скачивание.
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &self.model_state {
+                    ModelState::Missing => {
+                        ui.colored_label(egui::Color32::YELLOW, "● Модели распознавания ещё не скачаны");
+                        ui.label(
+                            "При первом запуске скачаются оригинальные модели (~36 МБ) с официального репозитория HuggingFace автора.",
+                        );
+                        ui.label("Лицензия моделей: GPL-3.0.");
+                        if ui.button("⬇ Скачать модели (36 МБ)").clicked() {
+                            self.start_download();
+                        }
+                        ui.hyperlink_to("Страница моделей на HuggingFace", HF_PAGE_URL);
+                    }
+                    ModelState::Downloading => {
+                        ui.label(&self.dl_stage);
+                        ui.add(egui::ProgressBar::new(self.dl_fraction).show_percentage());
+                    }
+                    ModelState::LoadingIntoRam => {
+                        ui.label("⏳ Загрузка моделей в оперативную память…");
+                    }
+                    ModelState::Ready => {
+                        let p = model_paths();
+                        ui.colored_label(egui::Color32::from_rgb(80, 210, 110), "● Модели готовы (на устройстве)");
+                        ui.small(format!("Папка моделей: {}", p.asr.parent().unwrap_or(&p.asr).display()));
+                    }
+                    ModelState::Error(e) => {
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка: {e}"));
+                        if ui.button("Повторить скачивание").clicked() {
+                            self.start_download();
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Настройки диктовки.
+            ui.add_enabled_ui(self.model_state == ModelState::Ready && !self.recording, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Язык речи:");
+                    egui::ComboBox::from_id_salt("lang_combo")
+                        .selected_text(LANGS[self.lang_idx].0)
+                        .show_ui(ui, |ui| {
+                            for (i, (label, _)) in LANGS.iter().enumerate() {
+                                ui.selectable_value(&mut self.lang_idx, i, *label);
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    ui.label("Горячая клавиша:");
+                    egui::ComboBox::from_id_salt("hotkey_combo")
+                        .selected_text(PRESETS[self.hotkey_idx].label)
+                        .show_ui(ui, |ui| {
+                            for (i, p) in PRESETS.iter().enumerate() {
+                                if ui.selectable_label(self.hotkey_idx == i, p.label).clicked() {
+                                    self.hotkey_idx = i;
+                                    if let Some(hk) = self.hotkey.as_mut() {
+                                        if let Err(e) = hk.set_preset(i) {
+                                            self.status_note = format!("Горячая клавиша: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
+                    ui.checkbox(&mut self.auto_paste, "Вставлять в поле автоматически (Cmd+V)")
+                        .on_hover_text("Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш.");
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Горячие слова (через запятую):");
+                    ui.text_edit_singleline(&mut self.hotwords_text);
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Кнопка управления записью.
+            ui.horizontal(|ui| {
+                let (label, color) = if self.finishing {
+                    ("Обработка финального прохода…".to_string(), egui::Color32::GRAY)
+                } else if self.recording {
+                    ("■ Остановить (или клавиша)".to_string(), egui::Color32::from_rgb(220, 70, 70))
+                } else {
+                    ("● Начать диктовку (или клавиша)".to_string(), egui::Color32::from_rgb(60, 170, 90))
+                };
+                let btn = egui::Button::new(egui::RichText::new(label).size(16.0).color(egui::Color32::WHITE))
+                    .fill(color)
+                    .min_size(egui::vec2(280.0, 38.0));
+                if ui.add_enabled(self.model_state == ModelState::Ready, btn).clicked() {
+                    if self.recording && !self.finishing {
+                        self.stop_recording(false);
+                    } else if !self.recording {
+                        self.start_recording(false);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            let current = if !self.live_text.is_empty() {
+                &self.live_text
+            } else {
+                &self.last_text
+            };
+            ui.label(if self.recording { "Текст (идёт распознавание):" } else { "Последний результат:" });
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_height(64.0);
+                ui.set_width(ui.available_width());
+                ui.label(if current.is_empty() { "…" } else { current });
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Копировать результат").clicked() && !self.last_text.is_empty() {
+                    match copy_to_clipboard(&self.last_text) {
+                        Ok(()) => self.status_note = "Скопировано в буфер обмена".to_string(),
+                        Err(e) => self.status_note = e.to_string(),
+                    }
+                }
+                if ui
+                    .button("Вставить в поле (через 3 с — кликните в нужное место)")
+                    .on_hover_text("У вас будет 3 секунды, чтобы переключиться в нужное приложение и кликнуть в поле ввода")
+                    .clicked()
+                    && !self.last_text.is_empty()
+                {
+                    let text = self.last_text.clone();
+                    let err_tx = self.paste_err_tx.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(3));
+                        if let Err(e) = paste_text_into_active_field(&text) {
+                            let _ = err_tx.send(format!("Ошибка вставки: {e:#}"));
+                        }
+                    });
+                    self.status_note =
+                        "Вставка через 3 секунды — переключитесь и кликните в нужное поле ввода".to_string();
+                }
+            });
+
+            if !self.status_note.is_empty() {
+                ui.label(egui::RichText::new(&self.status_note).small());
+            }
+
+            // Разрешения macOS.
+            #[cfg(target_os = "macos")]
+            if !self.accessibility_ok && !self.auto_paste {
+                ui.label(
+                    egui::RichText::new(
+                        "Режим без доступа к управлению: нужен только «Микрофон». Готовый текст сам кладётся в буфер — вы нажимаете Cmd+V сами.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            if !self.accessibility_ok && self.auto_paste {
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style())
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 170, 50)))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Для авто-вставки (нажатия Cmd+V вместо тебя) нужно разрешение на управление Mac. В macOS 27.3+ оно называется «Обход защиты системы и приложений» (на старых macOS — «Универсальный доступ»).",
+                        );
+                        ui.label("С macOS 27.3 Apple больше не показывает системный диалог — разрешение выдаётся только вручную в настройках:\n1) Нажми кнопку ниже — откроется нужный раздел (это и есть «Обход защиты системы и приложений», несмотря на ссылку Accessibility).\n2) Нажми «+» и выбери TinyDictate (или перетащи его значок из «Показать в Finder» в список).\n3) Для вставки в любую программу выбери «Обойти системную защиту». (Если диктуешь только в пару конкретных программ — можно выбрать «Выбрать приложения» и ограничить список ими.)\nГотово — жёлтая рамка исчезнет сама через пару секунд. Либо просто выключи галочку «Вставлять в поле автоматически» выше — тогда никакой доступ к управлению не нужен.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Открыть раздел в Системных настройках").clicked() {
+                                self.accessibility_ok = has_accessibility_permission(false);
+                                if !self.accessibility_ok {
+                                    open_accessibility_settings();
+                                    self.status_note =
+                                        "В настройках нажмите «+», добавьте TinyDictate и выберите «Обойти системную защиту»"
+                                            .to_string();
+                                }
+                            }
+                            if ui.button("Показать в Finder").clicked() {
+                                reveal_app_in_finder();
+                            }
+                        });
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Лицензия GPL-3.0").clicked() {
+                    self.show_license = true;
+                }
+                if ui.button("О программе и исходники").clicked() {
+                    self.show_about = true;
+                }
+            });
+        });
+
+        // Модальные/всплывающие окна.
+        let ctx = ui.ctx().clone();
+        if self.show_license {
+            egui::Window::new("Лицензия GNU GPL-3.0")
+                .open(&mut self.show_license)
+                .default_size([720.0, 520.0])
+                .show(&ctx, |ui| {
+                    ui.label("TinyDictate распространяется под лицензией GNU General Public License v3.0 или новее (GPL-3.0-or-later).");
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.monospace(LICENSE_TEXT);
+                    });
+                });
+        }
+
+        if self.show_about {
+            egui::Window::new("О программе и исходный код")
+                .open(&mut self.show_about)
+                .default_size([680.0, 520.0])
+                .show(&ctx, |ui| {
+                    ui.heading("TinyDictate 0.1.0");
+                    ui.label("Программа поставляется без каких-либо гарантий (as is) в соответствии с GPL-3.0.");
+                    ui.add_space(6.0);
+                    ui.label("Лицензия приложения и движка: GPL-3.0-or-later.");
+                    ui.label("Исходный код TinyDictate (соответствующая версия):");
+                    ui.hyperlink_to(PROJECT_SOURCE_URL, PROJECT_SOURCE_URL);
+                    ui.add_space(4.0);
+                    ui.label("Официальный движок tinyasr и исходные модели:");
+                    ui.hyperlink_to(UPSTREAM_REPO_URL, UPSTREAM_REPO_URL);
+                    ui.hyperlink_to(HF_PAGE_URL, HF_PAGE_URL);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label("Уведомления сторонних компонентов:");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.monospace(THIRD_PARTY_NOTICES);
+                    });
+                });
+        }
+    }
+}
+
+impl eframe::App for TinyDictateApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.draw(ui);
+        });
+    }
+}
