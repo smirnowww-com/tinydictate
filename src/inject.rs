@@ -86,14 +86,19 @@ pub fn paste_text_into_active_field(text: &str) -> Result<()> {
     let modifier = Key::Control;
 
     let res = (|| -> Result<()> {
-        #[cfg(target_os = "macos")]
-        let v_keycode: u16 = 9; // kVK_ANSI_V — физическая клавиша V, работает и при русской раскладке
-        #[cfg(target_os = "windows")]
-        let v_keycode: u16 = 0x56; // VK_V
-
         enigo.key(modifier, Direction::Press).context("key press modifier")?;
         std::thread::sleep(Duration::from_millis(35));
-        enigo.raw(v_keycode, Direction::Click).context("key V")?;
+        #[cfg(target_os = "macos")]
+        {
+            // kVK_ANSI_V (9) — физическая клавиша V, работает и при русской раскладке.
+            enigo.raw(9, Direction::Click).context("key V (macOS)")?;
+        }
+        #[cfg(windows)]
+        {
+            // Key::V -> VK_V -> системный скан-код V. Не использовать enigo.raw(0x56):
+            // на Windows raw() принимает скан-код (0x2F), а не виртуальный код 0x56!
+            enigo.key(Key::V, Direction::Click).context("key V (Windows)")?;
+        }
         std::thread::sleep(Duration::from_millis(35));
         enigo.key(modifier, Direction::Release).context("key release modifier")?;
         Ok(())

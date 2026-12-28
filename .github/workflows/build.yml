@@ -62,7 +62,7 @@ jobs:
       - name: Create source-code.zip (GPL-3.0 Corresponding Source)
         run: |
           mkdir -p /tmp/srcpkg/TinyDictate-0.1.0
-          cp -R Cargo.toml Cargo.lock LICENSE THIRD-PARTY-NOTICES.txt README.md src scripts vendor /tmp/srcpkg/TinyDictate-0.1.0/
+          cp -R Cargo.toml Cargo.lock LICENSE THIRD-PARTY-NOTICES.txt README.md AGENTS.md src scripts vendor /tmp/srcpkg/TinyDictate-0.1.0/
           cd /tmp/srcpkg && zip -r "$GITHUB_WORKSPACE/source-code.zip" TinyDictate-0.1.0
 
       - uses: actions/download-artifact@v4
