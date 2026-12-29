@@ -142,6 +142,17 @@ pub fn should_hide_to_tray(close_requested: bool, quit_from_tray: bool, tray_ava
     close_requested && !quit_from_tray && tray_available
 }
 
+/// Сворачивание окна в трей: реагируем только на реальное сворачивание показанного окна
+/// при живом значке трея и отсутствии команды выхода.
+pub fn should_minimize_to_tray(
+    native_minimized: Option<bool>,
+    quit_from_tray: bool,
+    tray_available: bool,
+    window_visible: bool,
+) -> bool {
+    native_minimized == Some(true) && !quit_from_tray && tray_available && window_visible
+}
+
 /// Политика активации macOS: Accessory (1) — приложение живёт в строке меню и не висит в Dock,
 /// Regular (0) — обычное приложение в Dock (fallback, если трей создать не удалось, чтобы окно
 /// никогда не оставалось «сиротой» без способа его открыть).
@@ -264,13 +275,32 @@ mod macos_ns {
         }
     }
 
+    unsafe fn msg_bool_sel(obj: Id, s: Sel, arg: Sel) -> bool {
+        let f: unsafe extern "C" fn(Id, Sel, Sel) -> bool =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, arg) }
+    }
+
     pub fn activate() {
-        if let Some(app) = shared_app() {
-            unsafe {
-                // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2) = 3.
-                let sel = sel_registerName(c"activateWithOptions:".as_ptr());
-                msg_void_usize(app, sel, 3);
+        // ВАЖНО: у самого объекта NSApplication в текущих macOS нет селектора activateWithOptions:
+        // (проверено через class_respondsToSelector в рантайме — вызов упадёт с unrecognized selector).
+        // Современный путь с поддержкой macOS 13 — NSRunningApplication.currentApplication.
+        unsafe {
+            let ra_cls = objc_getClass(c"NSRunningApplication".as_ptr());
+            if ra_cls.is_null() {
+                return;
             }
+            let cur_app = msg_id_0(ra_cls, sel_registerName(c"currentApplication".as_ptr()));
+            if cur_app.is_null() {
+                return;
+            }
+            let responds_sel = sel_registerName(c"respondsToSelector:".as_ptr());
+            let target_sel = sel_registerName(c"activateWithOptions:".as_ptr());
+            if !msg_bool_sel(cur_app, responds_sel, target_sel) {
+                return;
+            }
+            // NSRunningApplicationActivateAllWindows (1) | NSRunningApplicationActivateIgnoringOtherApps (2) = 3.
+            msg_void_usize(cur_app, target_sel, 3);
         }
     }
 }
@@ -332,6 +362,15 @@ mod tests {
     fn macos_stays_in_dock_fallback_if_tray_creation_failed() {
         assert_eq!(macos_activation_policy(true), 1, "трей есть — Dock не нужен");
         assert_eq!(macos_activation_policy(false), 0, "трей не создался — оставляем Dock, чтобы окно можно было найти");
+    }
+
+    #[test]
+    fn minimize_to_tray_only_when_window_visible_and_tray_alive() {
+        assert!(should_minimize_to_tray(Some(true), false, true, true));
+        assert!(!should_minimize_to_tray(Some(true), false, true, false), "уже скрытое окно не прячем повторно");
+        assert!(!should_minimize_to_tray(Some(true), true, true, true), "при выходе не мешаем закрытию");
+        assert!(!should_minimize_to_tray(Some(true), false, false, true), "без трея не прячем");
+        assert!(!should_minimize_to_tray(Some(false), false, true, true), "обычное окно не трогаем");
     }
 
     #[test]

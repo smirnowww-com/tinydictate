@@ -1,3 +1,4 @@
+use crate::autostart;
 use crate::hotkey::{HotkeyController, PRESETS};
 use crate::inject::{
     FocusTarget, PasteError, capture_focus_target, copy_to_clipboard, has_accessibility_permission,
@@ -71,16 +72,25 @@ pub struct TinyDictateApp {
     tray_error: Option<String>,
     quit_from_tray: bool,
     window_visible: bool,
+    /// Чтение реального состояния сворачивания нативного окна (winit `is_minimized` -> `NSWindow isMiniaturized`).
+    /// Используем вместо `viewport.minimized`, потому что egui-winit на macOS обновляет поле только при инициализации.
+    minimized_reader: std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// Действие по видимости при старте: Some(false) — удержать скрытым (успешный старт в трей), Some(true) — показать окно.
+    startup_visibility: Option<bool>,
+    autostart_on: bool,
 }
 
 impl Default for TinyDictateApp {
     fn default() -> Self {
-        Self::new()
+        Self::new(false, std::sync::Arc::new(|| None))
     }
 }
 
 impl TinyDictateApp {
-    pub fn new() -> Self {
+    pub fn new(
+        start_hidden: bool,
+        minimized_reader: std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    ) -> Self {
         let (cmd_tx, ev_rx, _handle) = spawn_worker();
         let (paste_err_tx, paste_err_rx) = mpsc::channel();
         let (hotkey, hotkey_err) = match HotkeyController::new(0) {
@@ -91,9 +101,17 @@ impl TinyDictateApp {
         // Если трей недоступен — оставляем обычную иконку в Dock (на macOS), чтобы окно не потерялось.
         let tray_res = TrayController::new();
         tray::apply_dock_visibility_mode(tray_res.is_ok());
+        let tray_available = tray_res.is_ok();
         let (tray, tray_error) = match tray_res {
             Ok(t) => (Some(t), None),
             Err(e) => (None, Some(e)),
+        };
+        // Автозапуск с --hidden: прячем окно только если значок трея реально создан.
+        // Если трей недоступен — показываем окно, чтобы у пользователя остался способ управления программой.
+        let (window_visible, startup_visibility) = if start_hidden {
+            if tray_available { (false, Some(false)) } else { (true, Some(true)) }
+        } else {
+            (true, None)
         };
 
         let ready_files = models_ready();
@@ -135,7 +153,10 @@ impl TinyDictateApp {
             tray,
             tray_error,
             quit_from_tray: false,
-            window_visible: true,
+            window_visible,
+            minimized_reader,
+            startup_visibility,
+            autostart_on: autostart::is_enabled().unwrap_or(false),
         }
     }
 
@@ -154,6 +175,14 @@ impl TinyDictateApp {
     }
 
     fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
+        if let Some(visible) = self.startup_visibility.take() {
+            if visible {
+                self.open_from_tray(ctx);
+            } else {
+                self.hide_to_tray(ctx);
+            }
+        }
+
         if let Some(tray) = &self.tray {
             for action in tray.poll() {
                 match action {
@@ -179,14 +208,17 @@ impl TinyDictateApp {
             return;
         }
 
-        // Кнопка сворачивания тоже прячет окно в трей (не оставляя значка в панели задач / Dock),
-        // но только пока окно показано — чтобы скрытое окно не дёргалось от служебного сброса флага.
-        if tray_available && !self.quit_from_tray && self.window_visible {
-            let minimized = ctx.input(|i| i.viewport().minimized);
-            if minimized == Some(true) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                self.hide_to_tray(ctx);
-            }
+        // Кнопка сворачивания (включая жёлтую кнопку macOS) прячет окно в трей.
+        // Читаем нативное состояние окна через winit `is_minimized` — не `viewport.minimized`,
+        // которое egui-winit на macOS обновляет только при создании окна.
+        let native_minimized = if tray_available && !self.quit_from_tray && self.window_visible {
+            (self.minimized_reader)()
+        } else {
+            None
+        };
+        if tray::should_minimize_to_tray(native_minimized, self.quit_from_tray, tray_available, self.window_visible) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.hide_to_tray(ctx);
         }
     }
 
@@ -528,6 +560,23 @@ impl TinyDictateApp {
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
+                    if ui
+                        .checkbox(&mut self.autostart_on, "Запускать при входе в систему (сразу в трей)")
+                        .on_hover_text("При входе в Windows/macOS TinyDictate будет запускаться фоном с аргументом --hidden (без открытия окна). Ручной запуск по-прежнему открывает настройки.")
+                        .changed()
+                    {
+                        let desired = self.autostart_on;
+                        if let Err(e) = autostart::set_enabled(desired) {
+                            self.autostart_on = autostart::is_enabled().unwrap_or(!desired);
+                            self.status_note = format!("Не удалось изменить автозапуск: {e}");
+                        } else {
+                            self.status_note = if desired {
+                                "Автозапуск включён — сработает при следующем входе в систему (значок в трее, без окна)".to_string()
+                            } else {
+                                "Автозапуск отключён".to_string()
+                            };
+                        }
+                    }
                     ui.checkbox(&mut self.auto_paste, "Вставлять в поле автоматически (Cmd+V)")
                         .on_hover_text("Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш.");
                 });
