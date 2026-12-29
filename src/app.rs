@@ -19,6 +19,14 @@ pub const UPSTREAM_REPO_URL: &str = "https://github.com/dkaraush/tinyasr";
 const LICENSE_TEXT: &str = include_str!("../LICENSE");
 const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 
+fn no_focus_target_hint() -> String {
+    if cfg!(windows) {
+        "не удалось определить активное окно другой программы при остановке записи (фокус был на самой TinyDictate или окно свёрнуто/недоступно — кликните в нужное текстовое поле перед диктовкой)".to_string()
+    } else {
+        "не удалось надёжно определить конкретное поле в фокусе при остановке записи (проверьте разрешение «Обход защиты системы и приложений» и что фокус был в текстовом поле другой программы)".to_string()
+    }
+}
+
 const LANGS: &[(&str, &str)] = &[
     ("Русский", "ru"),
     ("English", "en"),
@@ -255,9 +263,7 @@ impl TinyDictateApp {
                             thread::sleep(Duration::from_millis(80));
                             let result = match target {
                                 Some(target) => paste_text_into_active_field(&text, Some(&target)),
-                                None => Err(PasteError::not_sent(
-                                    "не удалось надёжно определить конкретное поле в фокусе при остановке записи (проверьте разрешение «Обход защиты системы и приложений» и что фокус был в текстовом поле другой программы)",
-                                )),
+                                None => Err(PasteError::not_sent(no_focus_target_hint())),
                             };
                             if let Err(e) = result {
                                 // Никакого автоматического копирования в буфер при отмене/сбое:
@@ -444,8 +450,18 @@ impl TinyDictateApp {
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
-                    ui.checkbox(&mut self.auto_paste, "Вставлять в поле автоматически (Cmd+V)")
-                        .on_hover_text("Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш.");
+                    let paste_label = if cfg!(windows) {
+                        "Вставлять в поле автоматически (Ctrl+V)"
+                    } else {
+                        "Вставлять в поле автоматически (Cmd+V)"
+                    };
+                    let paste_hint = if cfg!(windows) {
+                        "Выкл: программа кладёт текст в буфер обмена, а вы нажимаете Ctrl+V сами. Вкл: сразу вставляет в поле, которое было в фокусе при остановке диктовки."
+                    } else {
+                        "Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш."
+                    };
+                    ui.checkbox(&mut self.auto_paste, paste_label)
+                        .on_hover_text(paste_hint);
                 });
 
                 ui.horizontal(|ui| {

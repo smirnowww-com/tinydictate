@@ -80,9 +80,9 @@ fn run_mock(
             Ok(true)
         }
     };
-    let counter_fn = {
+    let is_ours_fn = {
         let w = world.clone();
-        move || w.borrow().counter
+        move |seq: u64, _text: &str| w.borrow().counter == Some(seq)
     };
     let mut emulate_fn = {
         let w = world.clone();
@@ -110,7 +110,7 @@ fn run_mock(
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate_fn,
         sleep: &sleep_fn,
     };
@@ -185,9 +185,9 @@ fn copy_between_snapshot_and_substitution_aborts_before_clearing() {
     let restore_fn = |_: &platform::ClipboardSnapshot, _expected: u64| -> Result<bool, PasteError> {
         panic!("буфер нами не менялся — restore не должен вызываться")
     };
-    let counter_fn = {
+    let is_ours_fn = {
         let w = world.clone();
-        move || w.borrow().counter
+        move |seq: u64, _t: &str| w.borrow().counter == Some(seq)
     };
     let mut emulate = |_v: &dyn Fn() -> bool| -> Result<(), PasteError> {
         panic!("эмуляция при отмене до записи запрещена")
@@ -196,7 +196,7 @@ fn copy_between_snapshot_and_substitution_aborts_before_clearing() {
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate,
         sleep: &|_| {},
     };
@@ -314,26 +314,21 @@ fn recopying_same_text_is_detected_by_counter_not_string() {
 }
 
 #[test]
-fn unavailable_counter_cancels_paste_before_v() {
-    let counter_calls = Rc::new(RefCell::new(0usize));
-    let counter_fn = {
-        let cc = counter_calls.clone();
-        move || {
-            *cc.borrow_mut() += 1;
-            None // Счётчик недоступен.
-        }
-    };
+fn lost_buffer_ownership_cancels_paste_before_v() {
+    // Буфер больше не принадлежит нашей записи (на macOS — счётчик недоступен/изменён,
+    // на Windows — текст в буфере заменён).
+    let is_ours_fn = |_seq: u64, _text: &str| false;
     let snapshot_fn = || Ok(dummy_snapshot_with_seq(100));
     let write_fn = |_t: &str, _s: &platform::ClipboardSnapshot| Ok(101u64);
     let restore_fn = |_s: &platform::ClipboardSnapshot, _seq: u64| Ok(true);
     let mut emulate = |_v: &dyn Fn() -> bool| -> Result<(), PasteError> {
-        panic!("при недоступном счётчике клавиша V не должна отправляться")
+        panic!("при потере владения буфером клавиша V не должна отправляться")
     };
     let mut hooks = PasteHooks {
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate,
         sleep: &|_| {},
     };
@@ -342,10 +337,80 @@ fn unavailable_counter_cancels_paste_before_v() {
 }
 
 #[test]
+fn windows_style_counter_bump_with_same_text_still_pastes_and_restores() {
+    // Воспроизводит баг v0.1.1 на Windows: после CloseClipboard Windows синтезирует CF_TEXT/CF_OEMTEXT
+    // и счётчик растёт с our_seq=101 до 102, хотя в буфере по-прежнему наш текст.
+    // С is_ours по тексту вставка обязана пройти, а восстановление — вернуть снимок пользователя.
+    let world = Rc::new(RefCell::new(MockWorld::default()));
+    let snapshot_fn = {
+        let w = world.clone();
+        move || Ok(dummy_snapshot_with_seq(w.borrow().counter.unwrap_or(100)))
+    };
+    let write_fn = {
+        let w = world.clone();
+        move |text: &str, _snap: &platform::ClipboardSnapshot| {
+            let mut st = w.borrow_mut();
+            st.writes += 1;
+            st.buffer = text.to_string();
+            st.counter = st.counter.map(|c| c + 1);
+            Ok(st.counter.unwrap())
+        }
+    };
+    let restore_fn = {
+        let w = world.clone();
+        move |_snap: &platform::ClipboardSnapshot, _expected: u64| {
+            let mut st = w.borrow_mut();
+            st.restores += 1;
+            if st.buffer != "наш диктованный текст" {
+                return Ok(false);
+            }
+            st.buffer = "USER-ORIGINAL".to_string();
+            st.counter = st.counter.map(|c| c + 1);
+            Ok(true)
+        }
+    };
+    // Проверка владения по тексту — как на Windows.
+    let is_ours_fn = {
+        let w = world.clone();
+        move |_seq: u64, text: &str| w.borrow().buffer == text
+    };
+    let mut emulate = |_verify: &dyn Fn() -> bool| -> Result<(), PasteError> {
+        let mut s = world.borrow_mut();
+        s.emulates += 1;
+        s.v_sent = true;
+        Ok(())
+    };
+    let sleep_fn = {
+        let w = world.clone();
+        let calls = std::cell::Cell::new(0usize);
+        move |_dur: Duration| {
+            if calls.get() == 0 {
+                // Синтез скрытых форматов при закрытии буфера: счётчик вырос, текст тот же.
+                w.borrow_mut().counter = Some(102);
+            }
+            calls.set(calls.get() + 1);
+        }
+    };
+    let mut hooks = PasteHooks {
+        snapshot: &snapshot_fn,
+        write_text: &write_fn,
+        restore: &restore_fn,
+        is_ours: &is_ours_fn,
+        emulate: &mut emulate,
+        sleep: &sleep_fn,
+    };
+    let res = paste_text_inner("наш диктованный текст", None, &mut hooks);
+    assert!(res.is_ok(), "синтез форматов не должен отменять вставку нашего текста: {res:?}");
+    let s = world.borrow();
+    assert!(s.v_sent);
+    assert_eq!(s.buffer, "USER-ORIGINAL", "снимок восстановлен даже при выросшем счётчике");
+}
+
+#[test]
 fn restore_failure_after_sent_v_is_reported_as_sent_buffer_not_restored() {
     let snapshot_fn = || Ok(dummy_snapshot_with_seq(100));
     let write_fn = |_t: &str, _s: &platform::ClipboardSnapshot| Ok(101u64);
-    let counter_fn = || Some(101u64);
+    let is_ours_fn = |_seq: u64, _t: &str| true;
     let restore_fn = |_s: &platform::ClipboardSnapshot, _seq: u64| -> Result<bool, PasteError> {
         Err(PasteError::not_sent("не удалось открыть/записать снимок"))
     };
@@ -354,7 +419,7 @@ fn restore_failure_after_sent_v_is_reported_as_sent_buffer_not_restored() {
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate,
         sleep: &|_| {},
     };
@@ -369,7 +434,7 @@ fn write_failure_after_clear_does_not_emulate_v() {
         Err(WriteTextError::new(WriteFailKind::RestoreFailed, "запись сломалась после очистки"))
     };
     let restore_fn = |_s: &platform::ClipboardSnapshot, _seq: u64| panic!("восстановление уже выполнено внутри write");
-    let counter_fn = || Some(100u64);
+    let is_ours_fn = |_seq: u64, _t: &str| true;
     let mut emulate = |_v: &dyn Fn() -> bool| -> Result<(), PasteError> {
         panic!("при ошибке записи клавиши не нажимаются")
     };
@@ -377,7 +442,7 @@ fn write_failure_after_clear_does_not_emulate_v() {
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate,
         sleep: &|_| {},
     };
@@ -394,13 +459,13 @@ fn snapshot_failure_touches_nothing() {
     let restore_fn = |_s: &platform::ClipboardSnapshot, _seq: u64| -> Result<bool, PasteError> {
         panic!("при ошибке снимка восстановление не нужно")
     };
-    let counter_fn = || Some(100u64);
+    let is_ours_fn = |_seq: u64, _t: &str| true;
     let mut emulate = |_v: &dyn Fn() -> bool| -> Result<(), PasteError> { panic!("нельзя") };
     let mut hooks = PasteHooks {
         snapshot: &snapshot_fn,
         write_text: &write_fn,
         restore: &restore_fn,
-        change_counter: &counter_fn,
+        is_ours: &is_ours_fn,
         emulate: &mut emulate,
         sleep: &|_| {},
     };
@@ -445,8 +510,8 @@ fn two_concurrent_pastes_are_serialized_and_never_mix_buffers() {
                     s.counter = s.counter.map(|c| c + 1);
                     Ok(true)
                 };
-                let counter_shared = shared.clone();
-                let counter_fn = move || counter_shared.lock().unwrap().counter;
+                let is_ours_shared = shared.clone();
+                let is_ours_fn = move |seq: u64, _t: &str| is_ours_shared.lock().unwrap().counter == Some(seq);
 
                 let emulate_shared = shared.clone();
                 let seen_clone = seen.clone();
@@ -461,7 +526,7 @@ fn two_concurrent_pastes_are_serialized_and_never_mix_buffers() {
                     snapshot: &snapshot_fn,
                     write_text: &write_fn,
                     restore: &restore_fn,
-                    change_counter: &counter_fn,
+                    is_ours: &is_ours_fn,
                     emulate: &mut emulate,
                     sleep: &|_| {},
                 };
@@ -524,11 +589,12 @@ mod named_clipboard {
         text: &str,
         emulate: &mut EmulateCallback<'_>,
     ) -> Result<(), PasteError> {
+        let is_ours = |seq: u64, _t: &str| platform::test_support::counter_named() == Some(seq);
         let mut hooks = PasteHooks {
             snapshot: &platform::test_support::snapshot_named,
             write_text: &platform::test_support::write_text_named,
             restore: &platform::test_support::restore_named,
-            change_counter: &platform::test_support::counter_named,
+            is_ours: &is_ours,
             emulate,
             sleep: &|_| {},
         };
@@ -740,11 +806,12 @@ mod named_clipboard {
             Err(PasteError::not_sent("сбой восстановления тестовой записи"))
         };
         let mut emulate = |_v: &dyn Fn() -> bool| Ok(());
+        let is_ours = |seq: u64, _t: &str| platform::test_support::counter_named() == Some(seq);
         let mut hooks = PasteHooks {
             snapshot: &platform::test_support::snapshot_named,
             write_text: &platform::test_support::write_text_named,
             restore: &restore_fail,
-            change_counter: &platform::test_support::counter_named,
+            is_ours: &is_ours,
             emulate: &mut emulate,
             sleep: &|_| {},
         };
@@ -767,6 +834,49 @@ mod named_clipboard {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_focus_tests {
+    use super::*;
+
+    fn target(pid: u32, fg: usize, focus: usize, rid: &[i32]) -> platform::FocusTargetInner {
+        platform::FocusTargetInner {
+            pid,
+            hwnd_foreground: fg,
+            hwnd_focus: focus,
+            control_type: 50004,
+            runtime_id: rid.to_vec(),
+        }
+    }
+
+    #[test]
+    fn windows_focus_matches_same_window_when_uia_soft_fields_missing_now() {
+        let saved = target(10, 100, 200, &[1, 2, 3]);
+        // UIA сейчас вернула контейнер/пустой runtime_id и hwndFocus временно null (0) — не отменяем.
+        let now = target(10, 100, 0, &[]);
+        assert!(platform::focus_target_matches(&saved, &now));
+    }
+
+    #[test]
+    fn windows_focus_rejects_other_pid_or_other_foreground_window() {
+        let saved = target(10, 100, 200, &[1, 2, 3]);
+        assert!(!platform::focus_target_matches(&saved, &target(11, 100, 200, &[1, 2, 3])));
+        assert!(!platform::focus_target_matches(&saved, &target(10, 101, 200, &[1, 2, 3])));
+        assert!(!platform::focus_target_matches(&saved, &target(0, 100, 200, &[1, 2, 3])));
+    }
+
+    #[test]
+    fn windows_focus_rejects_changed_control_inside_same_window_when_known() {
+        let saved = target(10, 100, 200, &[1, 2, 3]);
+        assert!(!platform::focus_target_matches(&saved, &target(10, 100, 201, &[1, 2, 3])));
+        assert!(!platform::focus_target_matches(&saved, &target(10, 100, 200, &[1, 2, 9])));
+    }
+
+    #[test]
+    fn windows_focus_restores_and_recaptures_on_real_desktop() {
+        let _ = capture_focus_target();
+    }
+}
+
 /// Нативные проверки Windows с системным буфером обмена.
 /// Обычный `cargo test` их НЕ запускает. Запускать только вручную в тестовой сессии на Windows:
 /// `cargo test --lib native_windows_system_clipboard -- --ignored --test-threads=1`
@@ -777,23 +887,11 @@ fn native_windows_system_clipboard_roundtrip_and_counter() {
     // Если исходный буфер не удалось сохранить — паникуем ДО первой записи в буфер.
     let original = platform::snapshot_clipboard().expect("не удалось сохранить исходный буфер Windows — запись запрещена");
 
-    struct RestoreGuard<'a> {
-        snap: &'a platform::ClipboardSnapshot,
-    }
-    impl Drop for RestoreGuard<'_> {
-        fn drop(&mut self) {
-            // Пытаемся вернуть исходный буфер по его фактическому seq после теста (безопасный best-effort).
-            if let Some(seq) = platform::clipboard_change_counter() {
-                let _ = platform::restore_clipboard(self.snap, seq);
-            }
-        }
-    }
-    let _guard = RestoreGuard { snap: &original };
-
     let snap = platform::snapshot_clipboard().unwrap();
     let our_seq = platform::write_clipboard_text("тест Windows TinyDictate", &snap).unwrap();
     assert_ne!(our_seq, snap.seq);
-    // Буфер наш — восстановление должно пройти.
-    assert!(platform::restore_clipboard(&snap, our_seq).unwrap());
-    assert_eq!(platform::clipboard_change_counter().unwrap(), platform::clipboard_change_counter().unwrap());
+    assert!(platform::clipboard_contains_text("тест Windows TinyDictate"));
+    // Буфер наш — восстановление по тексту должно пройти, даже если счётчик с тех пор вырос от синтеза форматов.
+    assert!(platform::restore_clipboard_if_ours(&snap, "тест Windows TinyDictate").unwrap());
+    assert_eq!(platform::snapshot_clipboard().unwrap().formats.len(), original.formats.len());
 }

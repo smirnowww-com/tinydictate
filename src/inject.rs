@@ -56,7 +56,7 @@ fn with_paste_lock<F: FnOnce() -> Result<(), PasteError>>(f: F) -> Result<(), Pa
 
 /// Идентификатор поля, которое было в фокусе в момент остановки диктовки.
 /// На macOS — PID приложения + AXUIElement фокусного элемента и его окна;
-/// на Windows — PID + HWND активного окна и фокусного контрола + runtime ID фокусного элемента UIA.
+/// на Windows — PID + HWND активного окна, а фокусный HWND и runtime ID UIA — мягкие дополнения.
 #[derive(Clone)]
 pub struct FocusTarget(Arc<platform::FocusTargetInner>);
 
@@ -66,8 +66,9 @@ impl fmt::Debug for FocusTarget {
     }
 }
 
-/// Снимает текущую цель фокуса. Возвращает None, если определить её надёжно нельзя
-/// (нет права Accessibility, фокус в самой TinyDictate, неизвестен фокусный элемент/контейнер UIA).
+/// Снимает текущую цель фокуса. Возвращает None, если цель определить нельзя
+/// (на macOS нет права Accessibility или неизвестен AX-элемент; на обеих ОС фокус в самой TinyDictate
+/// или нет активного окна другого приложения).
 pub fn capture_focus_target() -> Option<FocusTarget> {
     platform::capture_focus_target().map(|inner| FocusTarget(Arc::new(inner)))
 }
@@ -237,8 +238,11 @@ struct PasteHooks<'a> {
     /// внутри той же сессии OpenClipboard перед очисткой). Ok(true) — восстановили, Ok(false) — буфер уже
     /// изменился пользователем (не трогали), Err — восстановить не удалось.
     restore: &'a dyn Fn(&platform::ClipboardSnapshot, u64) -> Result<bool, PasteError>,
-    /// Системный счётчик изменений буфера; None — счётчик недоступен (для автовставки это отмена).
-    change_counter: &'a dyn Fn() -> Option<u64>,
+    /// Проверяет, что в буфере всё ещё наш временный текст `our_text` из записи с счётчиком `our_seq`.
+    /// macOS: строго по `changeCount == our_seq`.
+    /// Windows: по самому тексту `CF_UNICODETEXT` внутри открытой сессии буфера — на Windows счётчик
+    /// меняется от системного синтеза CF_TEXT/CF_OEMTEXT/CF_LOCALE и фоновых служб даже при том же тексте.
+    is_ours: &'a dyn Fn(u64, &str) -> bool,
     emulate: EmulateFn<'a>,
     sleep: &'a dyn Fn(Duration),
 }
@@ -289,11 +293,11 @@ fn paste_text_inner(
     };
 
     // Готовность к отправке V: и поле то же самое, и наш временный текст всё ещё владеет буфером
-    // по системному счётчику изменений (если пользователь нажал «Копировать результат» или скопировал
-    // любой новый текст — счётчик вырастет и вставка отменится).
+    // (на macOS — по счётчику, на Windows — по содержимому CF_UNICODETEXT; если пользователь нажал
+    // «Копировать результат» или скопировал другой текст — вставка отменится).
     let can_send_paste = || {
         is_target_ok()
-            && (hooks.change_counter)() == Some(our_seq)
+            && (hooks.is_ours)(our_seq, text)
     };
 
     (hooks.sleep)(Duration::from_millis(60));
@@ -334,7 +338,8 @@ fn paste_text_inner(
 ///
 /// - `target = Some(...)`: вставка отменяется, если привязанное поле сменилось или его нельзя надёжно определить.
 /// - `target = None`: только для ручной кнопки «Вставить в поле (через 3 с)», где пользователь сам выбирает поле.
-/// - Владение буфером проверяется по системному счётчику изменений и до отправки V, и перед восстановлением.
+/// - Владение буфером проверяется до отправки V и перед восстановлением: на macOS по счётчику изменений,
+///   на Windows по совпадению текста `CF_UNICODETEXT` (атомарно внутри открытой сессии при восстановлении).
 /// - На macOS проверки `changeCount` не являются атомарными с последующей записью (возможно малое окно гонки),
 ///   поэтому это защита от типичных переключений/копирований, а не транзакционная блокировка системного буфера.
 /// - Вся операция сериализована через `PASTE_MUTEX`.
@@ -344,11 +349,23 @@ pub fn paste_text_into_active_field(text: &str, target: Option<&FocusTarget>) ->
             target.map(|t| Box::new(move || focus_target_is_current(t)) as Box<dyn Fn() -> bool + '_>);
         let mut emulate = |verify: &dyn Fn() -> bool| send_paste_shortcut(verify);
 
+        #[cfg(target_os = "macos")]
+        let is_ours = |our_seq: u64, _text: &str| platform::clipboard_change_counter() == Some(our_seq);
+        #[cfg(windows)]
+        let is_ours = |_our_seq: u64, our_text: &str| platform::clipboard_contains_text(our_text);
+
+        #[cfg(target_os = "macos")]
+        let restore = |snap: &platform::ClipboardSnapshot, seq: u64| platform::restore_clipboard(snap, seq);
+        #[cfg(windows)]
+        let restore = |snap: &platform::ClipboardSnapshot, _seq: u64| {
+            platform::restore_clipboard_if_ours(snap, text)
+        };
+
         let mut hooks = PasteHooks {
             snapshot: &platform::snapshot_clipboard,
             write_text: &platform::write_clipboard_text,
-            restore: &platform::restore_clipboard,
-            change_counter: &platform::clipboard_change_counter,
+            restore: &restore,
+            is_ours: &is_ours,
             emulate: &mut emulate,
             sleep: &std::thread::sleep,
         };
@@ -1066,11 +1083,7 @@ mod platform {
         CF_BITMAP, CF_ENHMETAFILE, CF_METAFILEPICT, CF_PALETTE, CF_UNICODETEXT, SafeArrayAccessData,
         SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
     };
-    use windows_sys::Win32::UI::Accessibility::{
-        CUIAutomation, UIA_GroupControlTypeId, UIA_MenuBarControlTypeId,
-        UIA_PaneControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TitleBarControlTypeId,
-        UIA_ToolBarControlTypeId, UIA_WindowControlTypeId,
-    };
+    use windows_sys::Win32::UI::Accessibility::CUIAutomation;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo,
         GetMessageW, GetWindowThreadProcessId, GUITHREADINFO, HMENU, MSG, RegisterClassW, TranslateMessage,
@@ -1212,13 +1225,12 @@ mod platform {
 
     // Слоты vtable по UIAutomationClient.idl (IUnknown = слоты 0..=2):
     // IUIAutomation: CompareElements = 3, GetFocusedElement = 8.
-    // IUIAutomationElement: GetRuntimeId = 4, get_CurrentControlType = 21, get_CurrentNativeWindowHandle = 36.
+    // IUIAutomationElement: GetRuntimeId = 4, get_CurrentControlType = 21.
     const SLOT_RELEASE: usize = 2;
     const UIA_COMPARE_ELEMENTS_SLOT: usize = 3;
     const UIA_GET_FOCUSED_ELEMENT_SLOT: usize = 8;
     const ELEM_GET_RUNTIME_ID_SLOT: usize = 4;
     const ELEM_GET_CONTROL_TYPE_SLOT: usize = 21;
-    const ELEM_GET_NATIVE_HWND_SLOT: usize = 36;
 
     struct ComInitGuard {
         uninit: bool,
@@ -1307,17 +1319,6 @@ mod platform {
         }
     }
 
-    fn is_container_control_type(ct: i32) -> bool {
-        ct == UIA_WindowControlTypeId
-            || ct == UIA_PaneControlTypeId
-            || ct == UIA_GroupControlTypeId
-            || ct == UIA_MenuBarControlTypeId
-            || ct == UIA_StatusBarControlTypeId
-            || ct == UIA_TabControlTypeId
-            || ct == UIA_TitleBarControlTypeId
-            || ct == UIA_ToolBarControlTypeId
-    }
-
     fn elem_control_type(elem: ComPtr) -> Option<i32> {
         unsafe {
             let f: unsafe extern "system" fn(ComPtr, *mut i32) -> i32 =
@@ -1327,19 +1328,6 @@ mod platform {
                 None
             } else {
                 Some(ct)
-            }
-        }
-    }
-
-    fn elem_native_hwnd(elem: ComPtr) -> Option<usize> {
-        unsafe {
-            let f: unsafe extern "system" fn(ComPtr, *mut *mut c_void) -> i32 =
-                std::mem::transmute(com_slot(elem, ELEM_GET_NATIVE_HWND_SLOT));
-            let mut hwnd: *mut c_void = ptr::null_mut();
-            if f(elem, &mut hwnd) != 0 {
-                None
-            } else {
-                Some(hwnd as usize)
             }
         }
     }
@@ -1383,9 +1371,6 @@ mod platform {
 
     struct FocusedUiaElement {
         ptr: ComPtr,
-        control_type: i32,
-        runtime_id: Vec<i32>,
-        hwnd: Option<usize>,
     }
 
     impl Drop for FocusedUiaElement {
@@ -1394,26 +1379,14 @@ mod platform {
         }
     }
 
-    fn query_uia_focused(session: &UiaSession) -> Option<FocusedUiaElement> {
-        // Сразу оборачиваем COM-указатель владельцем с Drop — никаких ручных утечек при раннем return.
-        let mut elem = FocusedUiaElement {
-            ptr: session.focused_element()?,
-            control_type: 0,
-            runtime_id: Vec::new(),
-            hwnd: None,
-        };
-        let ct = elem_control_type(elem.ptr)?;
-        if is_container_control_type(ct) {
-            return None; // UIA вернула только контейнер — конкретное поле не определено.
-        }
-        let runtime_id = elem_runtime_id(elem.ptr)?;
-        if runtime_id.is_empty() {
-            return None;
-        }
-        elem.control_type = ct;
-        elem.runtime_id = runtime_id;
-        elem.hwnd = elem_native_hwnd(elem.ptr);
-        Some(elem)
+    /// Мягкий запрос UIA: контейнеры (Pane/Group и т.п.) и отсутствие runtime ID не делают цель неизвестной.
+    /// Возвращает None, только если сам фокусный COM-элемент получить не удалось.
+    fn query_uia_focused_soft(session: &UiaSession) -> Option<(i32, Vec<i32>)> {
+        // Оборачиваем COM-указатель владельцем с Drop — никаких утечек при выходе.
+        let elem = FocusedUiaElement { ptr: session.focused_element()? };
+        let ct = elem_control_type(elem.ptr).unwrap_or(0);
+        let runtime_id = elem_runtime_id(elem.ptr).unwrap_or_default();
+        Some((ct, runtime_id))
     }
 
     fn capture_win_focus() -> Option<FocusTargetInner> {
@@ -1427,32 +1400,28 @@ mod platform {
             if tid == 0 || pid == 0 || pid == std::process::id() {
                 return None;
             }
+            // hwndFocus best-effort: в ряде приложений временно равен null — окно (HWND+PID) всё равно известно.
             let mut info: GUITHREADINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-            if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndFocus.is_null() {
-                // Не подставляем главное окно вместо неизвестного фокусного контрола — поле неизвестно.
-                return None;
-            }
+            let hwnd_focus = if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndFocus.is_null() {
+                info.hwndFocus as usize
+            } else {
+                0
+            };
 
-            let session = UiaSession::new()?;
-            let focused = query_uia_focused(&session)?;
-            // Если UIA сообщила HWND элемента — его PID должен совпадать с процессом активного окна.
-            if let Some(native) = focused.hwnd {
-                if native != 0 {
-                    let mut el_pid: u32 = 0;
-                    GetWindowThreadProcessId(native as Hwnd, &mut el_pid);
-                    if el_pid != pid {
-                        return None;
-                    }
-                }
-            }
+            // UIA — только дополнение к окну. Не проверяем PID native HWND элемента: у хостовых окон
+            // (ApplicationFrameHost и др.) активное окно принадлежит хост-процессу, а контрол — приложению.
+            let (control_type, runtime_id) = match UiaSession::new() {
+                Some(session) => query_uia_focused_soft(&session).unwrap_or((0, Vec::new())),
+                None => (0, Vec::new()),
+            };
 
             Some(FocusTargetInner {
                 pid,
                 hwnd_foreground: hwnd_fg as usize,
-                hwnd_focus: info.hwndFocus as usize,
-                control_type: focused.control_type,
-                runtime_id: focused.runtime_id.clone(),
+                hwnd_focus,
+                control_type,
+                runtime_id,
             })
         }
     }
@@ -1461,16 +1430,32 @@ mod platform {
         capture_win_focus()
     }
 
+    fn focus_target_matches(saved: &FocusTargetInner, now: &FocusTargetInner) -> bool {
+        // Основная защита: вставка идёт в тот же процесс и то же активное окно, а не в другое приложение
+        // и не в собственное окно TinyDictate (capture_win_focus отфильтровывает наш PID).
+        if now.pid == 0 || now.pid != saved.pid || now.hwnd_foreground != saved.hwnd_foreground {
+            return false;
+        }
+        // Внутри того же окна: различие фокусных HWND — смена контрола (только если оба HWND известны).
+        if saved.hwnd_focus != 0 && now.hwnd_focus != 0 && now.hwnd_focus != saved.hwnd_focus {
+            return false;
+        }
+        // UIA runtime ID сравниваем, только когда он получен и при остановке, и сейчас: временный сбой
+        // UIA или контейнер не должен отменять вставку в то же самое окно/поле.
+        if !saved.runtime_id.is_empty()
+            && !now.runtime_id.is_empty()
+            && now.runtime_id != saved.runtime_id
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn target_is_current(saved: &FocusTargetInner) -> bool {
         let Some(now) = capture_win_focus() else {
             return false;
         };
-        now.pid == saved.pid
-            && now.hwnd_foreground == saved.hwnd_foreground
-            && now.hwnd_focus == saved.hwnd_focus
-            && now.control_type == saved.control_type
-            && !now.runtime_id.is_empty()
-            && now.runtime_id == saved.runtime_id
+        focus_target_matches(saved, &now)
     }
 
     fn is_non_hglobal_or_owner_format(fmt: u32) -> bool {
@@ -1652,8 +1637,9 @@ mod platform {
                 };
             }
 
-            let our_seq = GetClipboardSequenceNumber() as u64;
+            // Закрываем буфер до чтения счётчика, чтобы не брать промежуточное значение сессии.
             drop(guard);
+            let our_seq = GetClipboardSequenceNumber() as u64;
             if our_seq == snap.seq {
                 return Err(WriteTextError::new(
                     WriteFailKind::RestoreFailed,
@@ -1664,11 +1650,56 @@ mod platform {
         }
     }
 
-    pub fn restore_clipboard(snap: &ClipboardSnapshot, expected_seq: u64) -> Result<bool, PasteError> {
+    /// Читает CF_UNICODETEXT в уже открытой сессии OpenClipboard с ограничением по GlobalSize.
+    unsafe fn read_text_in_open_session() -> Option<String> {
+        unsafe {
+            let h = GetClipboardData(u32::from(CF_UNICODETEXT));
+            if h.is_null() {
+                return None;
+            }
+            SetLastError(0);
+            let size = GlobalSize(h);
+            if size == 0 && GetLastError() != 0 {
+                return None;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                return None;
+            }
+            let max_units = size / 2;
+            let ptr_u16 = p as *const u16;
+            let mut len = 0usize;
+            while len < max_units && *ptr_u16.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr_u16, len);
+            let out = String::from_utf16_lossy(slice);
+            GlobalUnlock(h);
+            Some(out)
+        }
+    }
+
+    /// Проверка владения буфером на Windows по содержимому, а не по счётчику: после CloseClipboard
+    /// Windows синтезирует CF_TEXT/CF_OEMTEXT/CF_LOCALE и фоновые службы делают записи, из-за чего
+    /// GetClipboardSequenceNumber растёт при неизменном тексте. OpenClipboardGuard делает паузы до 100 мс.
+    pub fn clipboard_contains_text(text: &str) -> bool {
+        match OpenClipboardGuard::open() {
+            Ok(guard) => {
+                let ok = unsafe { read_text_in_open_session() }.as_deref() == Some(text);
+                drop(guard);
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Восстанавливает снимок, только если в буфере всё ещё наш временный текст.
+    /// В открытой сессии OpenClipboard другие процессы не могут записать в буфер до CloseClipboard,
+    /// поэтому проверка текста и восстановление атомарны (не требуют сверки счётчика).
+    pub fn restore_clipboard_if_ours(snap: &ClipboardSnapshot, expected_text: &str) -> Result<bool, PasteError> {
         unsafe {
             let guard = OpenClipboardGuard::open().map_err(|e| PasteError::not_sent(e.to_string()))?;
-            // Счётчик сверяем внутри той же сессии OpenClipboard, где будем восстанавливать.
-            if GetClipboardSequenceNumber() as u64 != expected_seq {
+            if read_text_in_open_session().as_deref() != Some(expected_text) {
                 drop(guard);
                 return Ok(false);
             }
@@ -1676,10 +1707,6 @@ mod platform {
             drop(guard);
             Ok(true)
         }
-    }
-
-    pub fn clipboard_change_counter() -> Option<u64> {
-        Some(unsafe { GetClipboardSequenceNumber() as u64 })
     }
 }
 
