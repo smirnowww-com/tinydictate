@@ -56,7 +56,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    # always() нужен, чтобы отмена/недоступность macOS-раннера не пропускала выпуск релиза (continue-on-error этого не гарантирует).
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     needs: build
     runs-on: ubuntu-latest
     steps:
