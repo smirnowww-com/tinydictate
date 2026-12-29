@@ -1,6 +1,6 @@
 use crate::hotkey::{HotkeyController, PRESETS};
 use crate::inject::{
-    PasteError, copy_to_clipboard, foreground_app_id, has_accessibility_permission,
+    FocusTarget, PasteError, capture_focus_target, copy_to_clipboard, has_accessibility_permission,
     open_accessibility_settings, paste_text_into_active_field, reveal_app_in_finder,
 };
 use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
@@ -65,7 +65,7 @@ pub struct TinyDictateApp {
     paste_err_rx: mpsc::Receiver<String>,
     paste_err_tx: mpsc::Sender<String>,
     hotkey_err: Option<String>,
-    focus_at_stop: Option<u64>,
+    focus_at_stop: Option<FocusTarget>,
 }
 
 impl Default for TinyDictateApp {
@@ -170,6 +170,7 @@ impl TinyDictateApp {
             self.recording = true;
             self.finishing = false;
             self.stop_via_hotkey = via_hotkey;
+            self.focus_at_stop = None;
         }
     }
 
@@ -178,9 +179,10 @@ impl TinyDictateApp {
             return;
         }
         self.stop_via_hotkey = via_hotkey;
-        // Запоминаем процесс, в фокусе которого закончили диктовать. Если за время
-        // финального распознавания пользователь переключится в другое окно, вставлять туда не будем.
-        self.focus_at_stop = if via_hotkey { foreground_app_id() } else { None };
+        // Запоминаем конкретное поле в фокусе на момент остановки записи (PID + фокусный элемент и окно).
+        // Если за время финального распознавания поле, чат, окно или приложение сменится,
+        // либо цель нельзя будет надёжно определить — автовставка будет отменена.
+        self.focus_at_stop = if via_hotkey { capture_focus_target() } else { None };
         self.finishing = true;
         let _ = self.cmd_tx.send(WorkerCmd::StopRecording);
     }
@@ -243,26 +245,24 @@ impl TinyDictateApp {
                         self.status_note =
                             "Речь не распознана (тишина или слишком короткая фраза).".to_string();
                     } else if self.auto_paste && self.stop_via_hotkey {
-                        let expected_focus = self.focus_at_stop;
+                        let target = self.focus_at_stop.take();
                         let err_tx = self.paste_err_tx.clone();
-                        let fallback_text = text.clone();
                         thread::spawn(move || {
+                            // Поле уже запомнено в focus_at_stop. В тестовой сборке с feature
+                            // `manual-paste-delay` даём ~2 с спокойно перейти в другое поле.
+                            #[cfg(feature = "manual-paste-delay")]
+                            thread::sleep(Duration::from_millis(2000));
                             thread::sleep(Duration::from_millis(80));
-                            if let Err(e) = paste_text_into_active_field(&text, expected_focus) {
-                                match e {
-                                    PasteError::ClipboardNotTouched(msg) => {
-                                        let _ = err_tx.send(format!(
-                                            "{msg} Финальный текст лежит в поле «Последний результат» — нажмите «Копировать результат»."
-                                        ));
-                                    }
-                                    PasteError::Failed(msg) => {
-                                        let extra = match copy_to_clipboard(&fallback_text) {
-                                            Ok(()) => "Текст уже скопирован в буфер обмена — нажмите Ctrl+V / Cmd+V вручную в нужном поле.".to_string(),
-                                            Err(_) => "Текст сохранён в «Последнем результате» — скопируйте его кнопкой.".to_string(),
-                                        };
-                                        let _ = err_tx.send(format!("Авто-вставка отменена: {msg}. {extra}"));
-                                    }
-                                }
+                            let result = match target {
+                                Some(target) => paste_text_into_active_field(&text, Some(&target)),
+                                None => Err(PasteError::not_sent(
+                                    "не удалось надёжно определить конкретное поле в фокусе при остановке записи (проверьте разрешение «Обход защиты системы и приложений» и что фокус был в текстовом поле другой программы)",
+                                )),
+                            };
+                            if let Err(e) = result {
+                                // Никакого автоматического копирования в буфер при отмене/сбое:
+                                // там мог быть восстановленный снимок или новые данные пользователя.
+                                let _ = err_tx.send(e.user_message(true));
                             }
                         });
                     } else if !self.auto_paste {
@@ -508,7 +508,7 @@ impl TinyDictateApp {
                     thread::spawn(move || {
                         thread::sleep(Duration::from_secs(3));
                         if let Err(e) = paste_text_into_active_field(&text, None) {
-                            let _ = err_tx.send(format!("Ошибка вставки: {e}"));
+                            let _ = err_tx.send(e.user_message(false));
                         }
                     });
                     self.status_note =
@@ -621,5 +621,36 @@ impl eframe::App for TinyDictateApp {
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw(ui);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_paste_not_sent_error_offers_manual_copy_without_touching_clipboard() {
+        for msg in [
+            "фокусное поле сменилось",
+            "содержимое буфера обмена изменилось",
+            "нет права на эмуляцию клавиатуры",
+        ] {
+            let text = PasteError::not_sent(msg).user_message(true);
+            assert!(text.contains("Авто-вставка отменена"));
+            assert!(text.contains(msg));
+            assert!(text.contains("«Копировать результат»"));
+            assert!(text.contains("«Последнем результате»"));
+            assert!(!text.contains("уже скопирован в буфер"));
+        }
+    }
+
+    #[test]
+    fn sent_paste_restore_failure_warns_not_to_paste_twice() {
+        let text = PasteError::SentBufferNotRestored("writeObjects error".into()).user_message(true);
+        assert!(text.contains("уже отправлена"));
+        assert!(text.contains("Не вставляйте текст повторно"));
+        assert!(text.contains("«Последнем результате»"));
+        assert!(!text.contains("Авто-вставка отменена"));
+        assert!(!text.contains("«Копировать результат» для ручной вставки"));
     }
 }
