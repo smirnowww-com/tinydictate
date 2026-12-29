@@ -4,6 +4,7 @@ use crate::inject::{
     open_accessibility_settings, paste_text_into_active_field, reveal_app_in_finder,
 };
 use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
+use crate::tray::{self, TrayAction, TrayController};
 use crate::worker::{WorkerCmd, WorkerEvent, spawn_worker};
 use eframe::egui;
 use global_hotkey::HotKeyState;
@@ -66,6 +67,10 @@ pub struct TinyDictateApp {
     paste_err_tx: mpsc::Sender<String>,
     hotkey_err: Option<String>,
     focus_at_stop: Option<FocusTarget>,
+    tray: Option<TrayController>,
+    tray_error: Option<String>,
+    quit_from_tray: bool,
+    window_visible: bool,
 }
 
 impl Default for TinyDictateApp {
@@ -82,6 +87,15 @@ impl TinyDictateApp {
             Ok(hk) => (Some(hk), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
+        // Значок в трее / строке меню создаётся на главном потоке, когда цикл событий уже запущен.
+        // Если трей недоступен — оставляем обычную иконку в Dock (на macOS), чтобы окно не потерялось.
+        let tray_res = TrayController::new();
+        tray::apply_dock_visibility_mode(tray_res.is_ok());
+        let (tray, tray_error) = match tray_res {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e)),
+        };
+
         let ready_files = models_ready();
         let model_state = if ready_files {
             let _ = cmd_tx.send(WorkerCmd::LoadModels);
@@ -118,6 +132,61 @@ impl TinyDictateApp {
             paste_err_tx,
             hotkey_err,
             focus_at_stop: None,
+            tray,
+            tray_error,
+            quit_from_tray: false,
+            window_visible: true,
+        }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn open_from_tray(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        tray::activate_app_window();
+        ctx.request_repaint();
+    }
+
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = &self.tray {
+            for action in tray.poll() {
+                match action {
+                    TrayAction::OpenWindow => self.open_from_tray(ctx),
+                    TrayAction::HideWindow => {
+                        if self.tray.is_some() {
+                            self.hide_to_tray(ctx);
+                        }
+                    }
+                    TrayAction::Quit => {
+                        self.quit_from_tray = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        let tray_available = self.tray.is_some();
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if tray::should_hide_to_tray(close_requested, self.quit_from_tray, tray_available) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            return;
+        }
+
+        // Кнопка сворачивания тоже прячет окно в трей (не оставляя значка в панели задач / Dock),
+        // но только пока окно показано — чтобы скрытое окно не дёргалось от служебного сброса флага.
+        if tray_available && !self.quit_from_tray && self.window_visible {
+            let minimized = ctx.input(|i| i.viewport().minimized);
+            if minimized == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.hide_to_tray(ctx);
+            }
         }
     }
 
@@ -342,7 +411,22 @@ impl TinyDictateApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.add_space(6.0);
-            ui.heading("TinyDictate");
+            ui.horizontal(|ui| {
+                ui.heading("TinyDictate");
+                if self.tray.is_some() && ui.button("Свернуть в трей").clicked() {
+                    self.hide_to_tray(ui.ctx());
+                }
+            });
+            if self.tray.is_some() {
+                ui.label(
+                    egui::RichText::new("Значок приложения живёт в трее / строке меню: крестик и сворачивание прячут окно, но горячая клавиша продолжает работать. Полный выход — через меню значка «Закрыть TinyDictate».")
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(err) = &self.tray_error {
+                ui.label(egui::RichText::new(format!("Значок в трее недоступен ({err}) — окно работает в обычном режиме.")).small().weak());
+            }
             ui.label("Офлайн-диктовка в любое поле ввода. Движок tinyasr (GPL-3.0).");
 
             ui.add_space(10.0);
@@ -614,6 +698,9 @@ impl TinyDictateApp {
 
 impl eframe::App for TinyDictateApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_and_close(ctx);
+        // poll() внутри вызывает request_repaint_after(60 мс) — поэтому даже при скрытом
+        // окне eframe продолжает вызывать logic() (через update_logic_only) и хоткеи работают.
         self.poll(ctx);
     }
 

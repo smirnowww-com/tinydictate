@@ -4,6 +4,7 @@ pub mod hotkey;
 pub mod inject;
 pub mod models;
 pub mod text;
+pub mod tray;
 pub mod worker;
 
 use eframe::egui;
