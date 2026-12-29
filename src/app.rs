@@ -1,9 +1,11 @@
+use crate::autostart;
 use crate::hotkey::{HotkeyController, PRESETS};
 use crate::inject::{
     FocusTarget, PasteError, capture_focus_target, copy_to_clipboard, has_accessibility_permission,
     open_accessibility_settings, paste_text_into_active_field, reveal_app_in_finder,
 };
 use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
+use crate::tray::{self, TrayAction, TrayController};
 use crate::worker::{WorkerCmd, WorkerEvent, spawn_worker};
 use eframe::egui;
 use global_hotkey::HotKeyState;
@@ -66,22 +68,53 @@ pub struct TinyDictateApp {
     paste_err_tx: mpsc::Sender<String>,
     hotkey_err: Option<String>,
     focus_at_stop: Option<FocusTarget>,
+    tray: Option<TrayController>,
+    tray_error: Option<String>,
+    quit_from_tray: bool,
+    window_visible: bool,
+    /// Чтение реального состояния сворачивания нативного окна (winit `is_minimized` -> `NSWindow isMiniaturized`).
+    /// Используем вместо `viewport.minimized`, потому что egui-winit на macOS обновляет поле только при инициализации.
+    minimized_reader: std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// Действие по видимости при старте: Some(false) — удержать скрытым (успешный старт в трей), Some(true) — показать окно.
+    startup_visibility: Option<bool>,
+    autostart_status: autostart::Status,
+    last_autostart_check: Instant,
 }
 
 impl Default for TinyDictateApp {
     fn default() -> Self {
-        Self::new()
+        Self::new(false, std::sync::Arc::new(|| None))
     }
 }
 
 impl TinyDictateApp {
-    pub fn new() -> Self {
+    pub fn new(
+        start_hidden: bool,
+        minimized_reader: std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    ) -> Self {
         let (cmd_tx, ev_rx, _handle) = spawn_worker();
         let (paste_err_tx, paste_err_rx) = mpsc::channel();
         let (hotkey, hotkey_err) = match HotkeyController::new(0) {
             Ok(hk) => (Some(hk), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
+        // Значок в трее / строке меню создаётся на главном потоке, когда цикл событий уже запущен.
+        // Если трей недоступен — оставляем обычную иконку в Dock (на macOS), чтобы окно не потерялось.
+        let tray_res = TrayController::new();
+        tray::apply_dock_visibility_mode(tray_res.is_ok());
+        let tray_available = tray_res.is_ok();
+        let (tray, tray_error) = match tray_res {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e)),
+        };
+        // Автозапуск с --hidden: прячем окно только если значок трея реально создан.
+        // Если трей недоступен — показываем окно, чтобы у пользователя остался способ управления программой.
+        let (window_visible, startup_visibility) = if start_hidden {
+            if tray_available { (false, Some(false)) } else { (true, Some(true)) }
+        } else {
+            (true, None)
+        };
+
         let ready_files = models_ready();
         let model_state = if ready_files {
             let _ = cmd_tx.send(WorkerCmd::LoadModels);
@@ -118,6 +151,76 @@ impl TinyDictateApp {
             paste_err_tx,
             hotkey_err,
             focus_at_stop: None,
+            tray,
+            tray_error,
+            quit_from_tray: false,
+            window_visible,
+            minimized_reader,
+            startup_visibility,
+            autostart_status: autostart::status().unwrap_or(autostart::Status::Off),
+            last_autostart_check: Instant::now(),
+        }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn open_from_tray(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        tray::activate_app_window();
+        ctx.request_repaint();
+    }
+
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
+        if let Some(visible) = self.startup_visibility.take() {
+            if visible {
+                self.open_from_tray(ctx);
+            } else {
+                self.hide_to_tray(ctx);
+            }
+        }
+
+        if let Some(tray) = &self.tray {
+            for action in tray.poll() {
+                match action {
+                    TrayAction::OpenWindow => self.open_from_tray(ctx),
+                    TrayAction::HideWindow => {
+                        if self.tray.is_some() {
+                            self.hide_to_tray(ctx);
+                        }
+                    }
+                    TrayAction::Quit => {
+                        self.quit_from_tray = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        let tray_available = self.tray.is_some();
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if tray::should_hide_to_tray(close_requested, self.quit_from_tray, tray_available) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            return;
+        }
+
+        // Кнопка сворачивания (включая жёлтую кнопку macOS) прячет окно в трей.
+        // Читаем нативное состояние окна через winit `is_minimized` — не `viewport.minimized`,
+        // которое egui-winit на macOS обновляет только при создании окна.
+        let native_minimized = if tray_available && !self.quit_from_tray && self.window_visible {
+            (self.minimized_reader)()
+        } else {
+            None
+        };
+        if tray::should_minimize_to_tray(native_minimized, self.quit_from_tray, tray_available, self.window_visible) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.hide_to_tray(ctx);
         }
     }
 
@@ -330,6 +433,14 @@ impl TinyDictateApp {
             }
         }
 
+        // Периодическая проверка фактического состояния записи автозапуска (раз в 3 с).
+        if self.last_autostart_check.elapsed() >= Duration::from_secs(3) {
+            if let Ok(st) = autostart::status() {
+                self.autostart_status = st;
+            }
+            self.last_autostart_check = Instant::now();
+        }
+
         // Периодическая проверка прав Accessibility на macOS.
         if !self.accessibility_ok && self.last_perm_check.elapsed() > Duration::from_secs(2) {
             self.accessibility_ok = has_accessibility_permission(false);
@@ -339,10 +450,84 @@ impl TinyDictateApp {
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 
+    fn refresh_autostart_status(&mut self) {
+        self.last_autostart_check = Instant::now();
+        if let Ok(st) = autostart::status() {
+            self.autostart_status = st;
+        }
+    }
+
+    fn draw_autostart_section(&mut self, ui: &mut egui::Ui) {
+        // Блок НАМЕРЕННО находится вне add_enabled_ui(модели готовы): галочку и старую запись
+        // можно отключить или переписать всегда, даже до скачивания моделей или при их ошибке.
+        ui.add_space(4.0);
+        let mut checked = self.autostart_status == autostart::Status::OnCurrent;
+        if ui
+            .checkbox(&mut checked, "Запускать при входе в систему (сразу в трей)")
+            .on_hover_text("При входе в Windows/macOS TinyDictate будет запускаться фоном с аргументом --hidden (без открытия окна). Ручной запуск по-прежнему открывает настройки.")
+            .changed()
+        {
+            match autostart::set_enabled(checked) {
+                Ok(()) => {
+                    self.status_note = if checked {
+                        "Автозапуск включён для текущего расположения программы — сработает при следующем входе".to_string()
+                    } else {
+                        "Автозапуск отключён".to_string()
+                    };
+                }
+                Err(e) => {
+                    self.status_note = format!("Не удалось изменить автозапуск: {e}");
+                }
+            }
+            self.refresh_autostart_status();
+        }
+
+        if let autostart::Status::StalePath(old) = &self.autostart_status {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "Автозапуск сейчас прописан для старого или другого пути — для этой копии программы он не сработает:",
+            );
+            ui.small(old);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Обновить путь на текущую копию").clicked() {
+                    if let Err(e) = autostart::set_enabled(true) {
+                        self.status_note = format!("Не удалось обновить автозапуск: {e}");
+                    } else {
+                        self.status_note = "Путь автозапуска обновлён на текущий бинарник".to_string();
+                    }
+                    self.refresh_autostart_status();
+                }
+                if ui.button("Удалить старую запись").clicked() {
+                    if let Err(e) = autostart::set_enabled(false) {
+                        self.status_note = format!("Не удалось удалить запись автозапуска: {e}");
+                    } else {
+                        self.status_note = "Старая запись автозапуска удалена".to_string()
+                    }
+                    self.refresh_autostart_status();
+                }
+            });
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.add_space(6.0);
-            ui.heading("TinyDictate");
+            ui.horizontal(|ui| {
+                ui.heading("TinyDictate");
+                if self.tray.is_some() && ui.button("Свернуть в трей").clicked() {
+                    self.hide_to_tray(ui.ctx());
+                }
+            });
+            if self.tray.is_some() {
+                ui.label(
+                    egui::RichText::new("Значок приложения живёт в трее / строке меню: крестик и сворачивание прячут окно, но горячая клавиша продолжает работать. Полный выход — через меню значка «Закрыть TinyDictate».")
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(err) = &self.tray_error {
+                ui.label(egui::RichText::new(format!("Значок в трее недоступен ({err}) — окно работает в обычном режиме.")).small().weak());
+            }
             ui.label("Офлайн-диктовка в любое поле ввода. Движок tinyasr (GPL-3.0).");
 
             ui.add_space(10.0);
@@ -442,17 +627,15 @@ impl TinyDictateApp {
                     ui.colored_label(egui::Color32::LIGHT_RED, err);
                 }
 
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
-                    ui.checkbox(&mut self.auto_paste, "Вставлять в поле автоматически (Cmd+V)")
-                        .on_hover_text("Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш.");
-                });
+                draw_mode_checkboxes(ui, &mut self.push_to_talk, &mut self.auto_paste);
 
                 ui.horizontal(|ui| {
                     ui.label("Горячие слова (через запятую):");
                     ui.text_edit_singleline(&mut self.hotwords_text);
                 });
             });
+
+            self.draw_autostart_section(ui);
 
             ui.add_space(10.0);
 
@@ -612,8 +795,21 @@ impl TinyDictateApp {
     }
 }
 
+/// Чекбоксы режимов диктовки рисуются друг под другом (не в одну строку), чтобы гарантированно
+/// помещаться в минимальную ширину окна 680 pt. Возвращает их экранные прямоугольники для тестов вёрстки.
+fn draw_mode_checkboxes(ui: &mut egui::Ui, push_to_talk: &mut bool, auto_paste: &mut bool) -> (egui::Rect, egui::Rect) {
+    let r1 = ui.checkbox(push_to_talk, "Режим «зажал и говорю» (иначе: нажал — нажал)");
+    let r2 = ui
+        .checkbox(auto_paste, "Вставлять в поле автоматически (Cmd+V)")
+        .on_hover_text("Выкл: программа сама кладёт текст в буфер обмена, а вы нажимаете Cmd+V сами — специальное разрешение на управление Mac НЕ нужно. Вкл: вставляет сразу в поле под курсором, но требует разрешение на эмуляцию клавиш.");
+    (r1.rect, r2.rect)
+}
+
 impl eframe::App for TinyDictateApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_and_close(ctx);
+        // poll() внутри вызывает request_repaint_after(60 мс) — поэтому даже при скрытом
+        // окне eframe продолжает вызывать logic() (через update_logic_only) и хоткеи работают.
         self.poll(ctx);
     }
 
@@ -652,5 +848,30 @@ mod tests {
         assert!(text.contains("«Последнем результате»"));
         assert!(!text.contains("Авто-вставка отменена"));
         assert!(!text.contains("«Копировать результат» для ручной вставки"));
+    }
+
+    #[test]
+    fn mode_checkboxes_fit_within_680_and_780_width_without_clipping() {
+        for width in [680.0_f32, 780.0] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0))),
+                ..Default::default()
+            };
+            let mut r1 = false;
+            let mut r2 = true;
+            let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let mut avail_right = 0.0_f32;
+            let mut output = ctx.run_ui(input, |root_ui| {
+                avail_right = root_ui.max_rect().right();
+                rects = draw_mode_checkboxes(root_ui, &mut r1, &mut r2);
+            });
+            output.textures_delta.clear(); // Текстуры не отрисовываем в headless-тесте — дельты очищаем перед Drop.
+            assert!(rects.0.right() <= avail_right, "первый чекбокс помещается в ширину {width}: {:?} > {avail_right}", rects.0);
+            assert!(rects.1.right() <= avail_right, "второй чекбокс помещается в ширину {width}: {:?} > {avail_right}", rects.1);
+            assert!(rects.1.min.y > rects.0.min.y, "чекбоксы идут вертикально друг под другом");
+            assert!(avail_right <= width);
+            drop(output);
+        }
     }
 }
