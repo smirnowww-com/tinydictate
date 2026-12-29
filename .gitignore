@@ -2,3 +2,4 @@
 /dist
 *.app
 .DS_Store
+/REVIEW.md
