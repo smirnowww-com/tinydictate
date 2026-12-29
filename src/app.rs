@@ -89,6 +89,9 @@ pub struct TinyDictateApp {
     startup_visibility: Option<bool>,
     autostart_status: autostart::Status,
     last_autostart_check: Instant,
+    /// Небольшая нативная иконка поверх экрана во время записи (не забирает фокус).
+    recording_hud: crate::hud::RecordingHud,
+    show_recording_hud: bool,
 }
 
 impl Default for TinyDictateApp {
@@ -169,6 +172,8 @@ impl TinyDictateApp {
             startup_visibility,
             autostart_status: autostart::status().unwrap_or(autostart::Status::Off),
             last_autostart_check: Instant::now(),
+            recording_hud: crate::hud::RecordingHud::new(),
+            show_recording_hud: crate::hud::HUD_ENABLED_BY_DEFAULT,
         }
     }
 
@@ -291,6 +296,8 @@ impl TinyDictateApp {
         if !self.recording {
             return;
         }
+        // Прячем иконку-индикатор ДО захвата цели вставки, чтобы она никак не могла на неё повлиять.
+        self.recording_hud.hide_now();
         self.stop_via_hotkey = via_hotkey;
         // Запоминаем конкретное поле в фокусе на момент остановки записи (PID + фокусный элемент и окно).
         // Если за время финального распознавания поле, чат, окно или приложение сменится,
@@ -454,6 +461,12 @@ impl TinyDictateApp {
             self.accessibility_ok = has_accessibility_permission(false);
             self.last_perm_check = Instant::now();
         }
+
+        self.recording_hud.set_visible(crate::hud::should_show_hud(
+            self.show_recording_hud,
+            self.recording,
+            self.finishing,
+        ));
 
         ctx.request_repaint_after(Duration::from_millis(60));
     }
@@ -642,6 +655,9 @@ impl TinyDictateApp {
                     ui.text_edit_singleline(&mut self.hotwords_text);
                 });
             });
+
+            ui.checkbox(&mut self.show_recording_hud, "Показывать иконку записи на экране")
+                .on_hover_text("Небольшой значок по центру экрана только во время записи. Он прозрачен для кликов и не забирает фокус у текстового поля.");
 
             self.draw_autostart_section(ui);
 

@@ -160,65 +160,9 @@ pub fn macos_activation_policy(tray_available: bool) -> i32 {
     if tray_available { 1 } else { 0 }
 }
 
-/// Плоский цвет иконки микрофона (RGB); форма задаётся альфа-каналом — на macOS шаблонная
-/// иконка берёт только альфа-канал, на Windows виден цвет.
-const ICON_COLOR: [u8; 3] = [56, 176, 128];
-
-fn draw_mic_rgba(size: usize) -> Vec<u8> {
-    let mut rgba = vec![0u8; size * size * 4];
-    let s = size as f32;
-
-    // Параметры микрофона относительно 32x32 (масштабируем линейно).
-    let k = s / 32.0;
-    let px = 10.5 * k;
-    let py = 4.0 * k;
-    let pw = 11.0 * k;
-    let ph = 16.0 * k;
-    let pr = 5.0 * k;
-
-    let arc_cx = 16.0 * k;
-    let arc_cy = 14.5 * k;
-    let arc_r_in = 8.0 * k;
-    let arc_r_out = 10.0 * k;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            // Капсула микрофона — скруглённый прямоугольник.
-            let in_capsule = {
-                let dx = (fx - (px + pw / 2.0)).abs() - (pw / 2.0 - pr).max(0.0);
-                let dy = (fy - (py + ph / 2.0)).abs() - (ph / 2.0 - pr).max(0.0);
-                let ox = dx.max(0.0);
-                let oy = dy.max(0.0);
-                (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) <= pr
-            };
-
-            // Дуга крепления (нижняя половина кольца).
-            let dist_arc = ((fx - arc_cx).powi(2) + (fy - arc_cy).powi(2)).sqrt();
-            let in_arc = fy >= arc_cy - 1.2 * k && dist_arc >= arc_r_in && dist_arc <= arc_r_out;
-
-            // Ножка и основание.
-            let in_stem = fx >= 14.8 * k && fx <= 17.2 * k && fy >= 21.5 * k && fy <= 27.2 * k;
-            let in_base = fx >= 10.5 * k && fx <= 21.5 * k && fy >= 26.2 * k && fy <= 28.2 * k;
-
-            if in_capsule || in_arc || in_stem || in_base {
-                let i = (y * size + x) * 4;
-                rgba[i] = ICON_COLOR[0];
-                rgba[i + 1] = ICON_COLOR[1];
-                rgba[i + 2] = ICON_COLOR[2];
-                rgba[i + 3] = 255;
-            }
-        }
-    }
-    rgba
-}
-
 fn make_tray_icon() -> Result<Icon, String> {
-    let size = 32usize;
-    let rgba = draw_mic_rgba(size);
-    Icon::from_rgba(rgba, size as u32, size as u32).map_err(|e| format!("иконка трея: {e}"))
+    let (rgba, size) = crate::icons::tray_rgba_and_size();
+    Icon::from_rgba(rgba, size, size).map_err(|e| format!("иконка трея: {e}"))
 }
 
 // ---- Нативное переключение режима приложения на macOS (строка меню вместо Dock) ----
@@ -326,15 +270,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_has_opaque_microphone_and_transparent_corners() {
-        let rgba = draw_mic_rgba(32);
-        assert_eq!(rgba.len(), 32 * 32 * 4);
+    fn tray_icon_has_glyph_alpha_and_transparent_corners() {
+        let (rgba, size) = crate::icons::tray_rgba_and_size();
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
         assert_eq!(rgba[3], 0, "верхний левый угол прозрачный");
-        assert_eq!(rgba[(31 * 32 + 31) * 4 + 3], 0, "нижний правый угол прозрачный");
-        // Центр капсулы микрофона непрозрачен.
-        let center_idx = (10 * 32 + 16) * 4;
-        assert_eq!(rgba[center_idx + 3], 255);
-        assert_eq!(rgba[center_idx], ICON_COLOR[0]);
+        let last = ((size - 1) * size + (size - 1)) as usize * 4;
+        assert_eq!(rgba[last + 3], 0, "нижний правый угол прозрачный");
+        let opaque_pixels = (0..(size * size) as usize).filter(|&i| rgba[i * 4 + 3] > 128).count();
+        assert!(opaque_pixels > 40, "в иконке трея должен быть видимый символ, а не пустой кадр");
     }
 
     #[test]

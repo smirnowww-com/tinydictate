@@ -25,6 +25,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "target/release/${BIN_NAME}" "$APP_DIR/Contents/MacOS/${BIN_NAME}"
+cp "src/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp LICENSE "$APP_DIR/Contents/Resources/LICENSE"
 cp THIRD-PARTY-NOTICES.txt "$APP_DIR/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
@@ -40,6 +41,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>0.1.1</string>
   <key>CFBundleExecutable</key><string>${BIN_NAME}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
