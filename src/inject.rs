@@ -654,8 +654,13 @@ mod platform {
             let attr_window = RetainedCf::utf8("AXWindow").ok()?;
             let attr_focused_win = RetainedCf::utf8("AXFocusedWindow").ok()?;
 
-            let syswide = RetainedCf::from_new(AXUIElementCreateSystemWide())?;
-            let element = copy_ax_attr(syswide.ptr(), attr_focused_ui.ptr())?;
+            let app_el = RetainedCf::from_new(AXUIElementCreateApplication(pid))?;
+            let element = copy_ax_attr(app_el.ptr(), attr_focused_ui.ptr())
+                .or_else(|| {
+                    // Запасной путь: некоторые приложения отдают фокус только через systemwide.
+                    let syswide = RetainedCf::from_new(AXUIElementCreateSystemWide())?;
+                    copy_ax_attr(syswide.ptr(), attr_focused_ui.ptr())
+                })?;
 
             let mut el_pid: i32 = 0;
             if AXUIElementGetPid(element.ptr(), &mut el_pid) != AX_SUCCESS || el_pid != pid {
