@@ -40,6 +40,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>0.1.1</string>
   <key>CFBundleExecutable</key><string>${BIN_NAME}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>TinyDictate использует микрофон, чтобы превращать вашу речь в текст прямо на устройстве.</string>
