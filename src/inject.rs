@@ -226,23 +226,38 @@ impl WriteTextError {
     }
 }
 
+/// Подтверждение записи нашего временного текста в буфер обмена.
+/// macOS владеет буфером по `seq` (`changeCount`); на Windows важна уникальная метка операции `tag`,
+/// записанная в отдельном зарегистрированном формате вместе с текстом: она переживает системный
+/// синтез CF_TEXT/CF_OEMTEXT/CF_LOCALE, но исчезает при любой новой копии пользователя.
+#[derive(Debug, Clone)]
+struct WriteReceipt {
+    // На macOS владение проверяется по `seq`, на Windows — по тексту и метке `tag`.
+    #[cfg_attr(windows, allow(dead_code))]
+    seq: u64,
+    // Метка в собственном формате Windows читается только на Windows; на macOS владение по `seq`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tag: String,
+}
+
 type EmulateFn<'a> = &'a mut dyn FnMut(&dyn Fn() -> bool) -> Result<(), PasteError>;
 
 struct PasteHooks<'a> {
     /// Полный снимок текущего буфера со счётчиком `seq` исходного буфера (или ошибка без записи).
     snapshot: &'a dyn Fn() -> Result<platform::ClipboardSnapshot, PasteError>,
-    /// Записывает наш текст, только если счётчик исходного буфера равен `snap.seq`, и возвращает
-    /// счётчик ИМЕННО СВОЕЙ записи (`our_seq`). При сбое после очистки сам пытается восстановить снимок.
-    write_text: &'a dyn Fn(&str, &platform::ClipboardSnapshot) -> Result<u64, WriteTextError>,
-    /// Восстанавливает снимок, только если текущий счётчик равен `expected_seq` (на Windows — проверка
-    /// внутри той же сессии OpenClipboard перед очисткой). Ok(true) — восстановили, Ok(false) — буфер уже
-    /// изменился пользователем (не трогали), Err — восстановить не удалось.
-    restore: &'a dyn Fn(&platform::ClipboardSnapshot, u64) -> Result<bool, PasteError>,
-    /// Проверяет, что в буфере всё ещё наш временный текст `our_text` из записи с счётчиком `our_seq`.
-    /// macOS: строго по `changeCount == our_seq`.
-    /// Windows: по самому тексту `CF_UNICODETEXT` внутри открытой сессии буфера — на Windows счётчик
-    /// меняется от системного синтеза CF_TEXT/CF_OEMTEXT/CF_LOCALE и фоновых служб даже при том же тексте.
-    is_ours: &'a dyn Fn(u64, &str) -> bool,
+    /// Записывает наш текст, только если снимок актуален (`snap.seq`), и возвращает `WriteReceipt`
+    /// (`seq` и уникальная метка операции `tag` для Windows). При сбое после очистки сам пытается восстановить снимок.
+    write_text: &'a dyn Fn(&str, &platform::ClipboardSnapshot) -> Result<WriteReceipt, WriteTextError>,
+    /// Восстанавливает снимок, только если буфер всё ещё принадлежит этой операции по `receipt`.
+    /// Ok(true) — восстановили, Ok(false) — буфер уже изменился пользователем (не трогали), Err — сбой.
+    restore: &'a dyn Fn(&platform::ClipboardSnapshot, &WriteReceipt) -> Result<bool, PasteError>,
+    /// Проверяет, что в буфере всё ещё наш текст `our_text` и наша запись `receipt`, и возвращает
+    /// `Some(seq)` — системный счётчик буфера, снятый **внутри той же сессии проверки** (macOS — `changeCount`,
+    /// Windows — `GetClipboardSequenceNumber` внутри `OpenClipboard`); иначе `None`.
+    /// macOS дополнительно требует `changeCount == receipt.seq`; Windows — совпадение текста и метки, а не счётчика записи.
+    is_ours: &'a dyn Fn(&WriteReceipt, &str) -> Option<u64>,
+    /// Мгновенное чтение текущего счётчика буфера БЕЗ `OpenClipboard` (для проверки после запроса фокуса перед V).
+    buffer_seq_now: &'a dyn Fn() -> Option<u64>,
     emulate: EmulateFn<'a>,
     sleep: &'a dyn Fn(Duration),
 }
@@ -250,9 +265,9 @@ struct PasteHooks<'a> {
 fn restore_reporting_error(
     hooks: &PasteHooks<'_>,
     snapshot: &platform::ClipboardSnapshot,
-    our_seq: u64,
+    receipt: &WriteReceipt,
 ) -> Result<(), String> {
-    match (hooks.restore)(snapshot, our_seq) {
+    match (hooks.restore)(snapshot, receipt) {
         Ok(true) => Ok(()),
         Ok(false) => Ok(()), // Буфер изменил пользователь — оставляем его данные в покое.
         Err(e) => Err(e.to_string()),
@@ -277,8 +292,8 @@ fn paste_text_inner(
 
     let snapshot = (hooks.snapshot)().map_err(|e| PasteError::not_sent(e.to_string()))?;
 
-    let our_seq = match (hooks.write_text)(text, &snapshot) {
-        Ok(seq) => seq,
+    let receipt = match (hooks.write_text)(text, &snapshot) {
+        Ok(r) => r,
         Err(e) => {
             let detail = match e.kind {
                 WriteFailKind::Untouched | WriteFailKind::Superseded => e.message,
@@ -292,19 +307,24 @@ fn paste_text_inner(
         }
     };
 
-    // Готовность к отправке V: и поле то же самое, и наш временный текст всё ещё владеет буфером
-    // (на macOS — по счётчику, на Windows — по содержимому CF_UNICODETEXT; если пользователь нажал
-    // «Копировать результат» или скопировал другой текст — вставка отменится).
+    // Защита в обе стороны (закрывает и ожидание OpenClipboard, и медленный запрос UIA/AX):
+    // 1) Внутри одной сессии проверяем наш текст/метку и снимаем текущий счётчик `sampled_seq`
+    //    (сравниваем с НЕДАВНИМ счётчиком, а не с моментом записи — поздний синтез форматов уже учтён).
+    // 2) Проверяем целевое поле/окно (фокус проверяется после ожидания буфера).
+    // 3) Прямо перед клавишей V сверяем, что счётчик буфера не ушёл от `sampled_seq` за время проверки фокуса.
+    //    Если за время UIA/AX-запроса пользователь скопировал новый текст — V не отправляется.
     let can_send_paste = || {
-        is_target_ok()
-            && (hooks.is_ours)(our_seq, text)
+        let Some(sampled_seq) = (hooks.is_ours)(&receipt, text) else {
+            return false;
+        };
+        is_target_ok() && (hooks.buffer_seq_now)() == Some(sampled_seq)
     };
 
     (hooks.sleep)(Duration::from_millis(60));
 
     if !can_send_paste() {
         // restore сам сверит счётчик: чужие данные пользователя не затрутся.
-        let restore_note = match restore_reporting_error(hooks, &snapshot, our_seq) {
+        let restore_note = match restore_reporting_error(hooks, &snapshot, &receipt) {
             Ok(()) => String::new(),
             Err(re) => format!(" Кроме того, восстановить снимок не удалось: {re}."),
         };
@@ -317,7 +337,7 @@ fn paste_text_inner(
 
     // Даём целевому приложению прочитать наш текст (при успехе, отмене и ошибке эмуляции).
     (hooks.sleep)(Duration::from_millis(400));
-    let restore_result = restore_reporting_error(hooks, &snapshot, our_seq);
+    let restore_result = restore_reporting_error(hooks, &snapshot, &receipt);
 
     match (key_result, restore_result) {
         (Ok(()), Ok(())) => Ok(()),
@@ -339,7 +359,8 @@ fn paste_text_inner(
 /// - `target = Some(...)`: вставка отменяется, если привязанное поле сменилось или его нельзя надёжно определить.
 /// - `target = None`: только для ручной кнопки «Вставить в поле (через 3 с)», где пользователь сам выбирает поле.
 /// - Владение буфером проверяется до отправки V и перед восстановлением: на macOS по счётчику изменений,
-///   на Windows по совпадению текста `CF_UNICODETEXT` (атомарно внутри открытой сессии при восстановлении).
+///   на Windows по совпадению текста `CF_UNICODETEXT` И уникальной метки операции в собственном формате
+///   (атомарно внутри одной открытой сессии `OpenClipboard` при восстановлении).
 /// - На macOS проверки `changeCount` не являются атомарными с последующей записью (возможно малое окно гонки),
 ///   поэтому это защита от типичных переключений/копирований, а не транзакционная блокировка системного буфера.
 /// - Вся операция сериализована через `PASTE_MUTEX`.
@@ -350,15 +371,23 @@ pub fn paste_text_into_active_field(text: &str, target: Option<&FocusTarget>) ->
         let mut emulate = |verify: &dyn Fn() -> bool| send_paste_shortcut(verify);
 
         #[cfg(target_os = "macos")]
-        let is_ours = |our_seq: u64, _text: &str| platform::clipboard_change_counter() == Some(our_seq);
+        let is_ours = |r: &WriteReceipt, _text: &str| {
+            let c = platform::clipboard_change_counter();
+            if c == Some(r.seq) { c } else { None }
+        };
         #[cfg(windows)]
-        let is_ours = |_our_seq: u64, our_text: &str| platform::clipboard_contains_text(our_text);
+        let is_ours = |r: &WriteReceipt, our_text: &str| {
+            platform::our_entry_and_recent_seq(our_text, &r.tag)
+        };
+        let buffer_seq_now = || platform::clipboard_change_counter();
 
         #[cfg(target_os = "macos")]
-        let restore = |snap: &platform::ClipboardSnapshot, seq: u64| platform::restore_clipboard(snap, seq);
+        let restore = |snap: &platform::ClipboardSnapshot, r: &WriteReceipt| {
+            platform::restore_clipboard(snap, r.seq)
+        };
         #[cfg(windows)]
-        let restore = |snap: &platform::ClipboardSnapshot, _seq: u64| {
-            platform::restore_clipboard_if_ours(snap, text)
+        let restore = |snap: &platform::ClipboardSnapshot, r: &WriteReceipt| {
+            platform::restore_clipboard_if_ours(snap, text, &r.tag)
         };
 
         let mut hooks = PasteHooks {
@@ -366,6 +395,7 @@ pub fn paste_text_into_active_field(text: &str, target: Option<&FocusTarget>) ->
             write_text: &platform::write_clipboard_text,
             restore: &restore,
             is_ours: &is_ours,
+            buffer_seq_now: &buffer_seq_now,
             emulate: &mut emulate,
             sleep: &std::thread::sleep,
         };
@@ -381,7 +411,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{PasteError, WriteFailKind, WriteTextError};
+    use super::{PasteError, WriteFailKind, WriteReceipt, WriteTextError};
     use std::ffi::{CStr, c_char, c_void};
 
     type Obj = *mut c_void;
@@ -717,7 +747,7 @@ mod platform {
         }
     }
 
-    fn write_on(pb: Obj, text: &str, snap: &ClipboardSnapshot) -> Result<u64, WriteTextError> {
+    fn write_on(pb: Obj, text: &str, snap: &ClipboardSnapshot) -> Result<WriteReceipt, WriteTextError> {
         unsafe {
             // Подготавливаем CFString до очистки буфера, чтобы сбой подготовки не стёр данные.
             let uti = match RetainedCf::utf8("public.utf8-plain-text") {
@@ -747,7 +777,7 @@ mod platform {
             }
             let written = change_count_on(pb) == Some(our_seq)
                 && msg_bool_2(pb, sel(c"setString:forType:"), s.ptr(), uti.ptr()) != 0;
-            finish_write_on(pb, snap, our_seq, written)
+            finish_write_on(pb, snap, our_seq, written).map(|seq| WriteReceipt { seq, tag: String::new() })
         }
     }
 
@@ -868,7 +898,7 @@ mod platform {
         snapshot_on(general_pasteboard()?)
     }
 
-    pub fn write_clipboard_text(text: &str, snap: &ClipboardSnapshot) -> Result<u64, WriteTextError> {
+    pub fn write_clipboard_text(text: &str, snap: &ClipboardSnapshot) -> Result<WriteReceipt, WriteTextError> {
         let pb = general_pasteboard().map_err(|e| WriteTextError::new(WriteFailKind::Untouched, e.to_string()))?;
         write_on(pb, text, snap)
     }
@@ -919,7 +949,7 @@ mod platform {
             snapshot_on(test_pasteboard_ptr() as Obj)
         }
 
-        pub fn write_text_named(text: &str, snap: &ClipboardSnapshot) -> Result<u64, WriteTextError> {
+        pub fn write_text_named(text: &str, snap: &ClipboardSnapshot) -> Result<WriteReceipt, WriteTextError> {
             write_on(test_pasteboard_ptr() as Obj, text, snap)
         }
 
@@ -1057,9 +1087,31 @@ mod platform {
     }
 }
 
+/// Чистые правила сопоставления фокуса на Windows (отделены от ОС, чтобы тестировать на любой ОС).
+/// Кортеж: (pid, hwnd_foreground, hwnd_focus, runtime_id).
+/// PID и активное окно обязательны. Если при остановке конкретный контрол / UIA runtime ID был ИЗВЕСТЕН,
+/// перед вставкой он обязан остаться известным и совпасть — потеря идентификатора отменяет вставку.
+/// Мягкая проверка только по окну допускается лишь если окно уже на старте отдавало только окно.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_focus_rules_match(
+    saved: (u32, usize, usize, &[i32]),
+    now: (u32, usize, usize, &[i32]),
+) -> bool {
+    if now.0 == 0 || now.0 != saved.0 || now.1 != saved.1 {
+        return false;
+    }
+    if saved.2 != 0 && now.2 != saved.2 {
+        return false;
+    }
+    if !saved.3.is_empty() && now.3 != saved.3 {
+        return false;
+    }
+    true
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{PasteError, WriteFailKind, WriteTextError};
+    use super::{PasteError, WriteFailKind, WriteReceipt, WriteTextError};
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::{Mutex, OnceLock};
@@ -1073,8 +1125,9 @@ mod platform {
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
+    use std::sync::atomic::{AtomicU64, Ordering};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -1430,24 +1483,10 @@ mod platform {
     }
 
     pub fn focus_target_matches(saved: &FocusTargetInner, now: &FocusTargetInner) -> bool {
-        // Основная защита: вставка идёт в тот же процесс и то же активное окно, а не в другое приложение
-        // и не в собственное окно TinyDictate (capture_win_focus отфильтровывает наш PID).
-        if now.pid == 0 || now.pid != saved.pid || now.hwnd_foreground != saved.hwnd_foreground {
-            return false;
-        }
-        // Внутри того же окна: различие фокусных HWND — смена контрола (только если оба HWND известны).
-        if saved.hwnd_focus != 0 && now.hwnd_focus != 0 && now.hwnd_focus != saved.hwnd_focus {
-            return false;
-        }
-        // UIA runtime ID сравниваем, только когда он получен и при остановке, и сейчас: временный сбой
-        // UIA или контейнер не должен отменять вставку в то же самое окно/поле.
-        if !saved.runtime_id.is_empty()
-            && !now.runtime_id.is_empty()
-            && now.runtime_id != saved.runtime_id
-        {
-            return false;
-        }
-        true
+        super::windows_focus_rules_match(
+            (saved.pid, saved.hwnd_foreground, saved.hwnd_focus, &saved.runtime_id),
+            (now.pid, now.hwnd_foreground, now.hwnd_focus, &now.runtime_id),
+        )
     }
 
     pub fn target_is_current(saved: &FocusTargetInner) -> bool {
@@ -1502,6 +1541,10 @@ mod platform {
                     break;
                 }
                 fmt = next;
+                if fmt == marker_format_id() {
+                    // Служебный формат метки TinyDictate (если остался от прежнего сбоя) в снимок не берём.
+                    continue;
+                }
 
                 if is_non_hglobal_or_owner_format(fmt) {
                     return Err(PasteError::not_sent(
@@ -1582,13 +1625,40 @@ mod platform {
         }
     }
 
-    pub fn write_clipboard_text(text: &str, snap: &ClipboardSnapshot) -> Result<u64, WriteTextError> {
+    fn marker_format_id() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| unsafe {
+            let name: Vec<u16> = "TinyDictate.PasteOpToken.v1\0".encode_utf16().collect();
+            RegisterClipboardFormatW(name.as_ptr())
+        })
+    }
+
+    fn next_marker_tag() -> String {
+        static NEXT_OP: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT_OP.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("tinydictate:{}:{n}:{nanos}", std::process::id())
+    }
+
+    pub fn write_clipboard_text(text: &str, snap: &ClipboardSnapshot) -> Result<WriteReceipt, WriteTextError> {
         unsafe {
-            // HGLOBAL для временного текста готовим заранее — до OpenClipboard и EmptyClipboard.
+            let fmt_marker = marker_format_id();
+            if fmt_marker == 0 {
+                return Err(WriteTextError::new(
+                    WriteFailKind::Untouched,
+                    "не удалось зарегистрировать формат метки буфера — буфер не тронут",
+                ));
+            }
+            let tag = next_marker_tag();
+
+            // HGLOBAL и текста, и метки готовим ДО OpenClipboard/EmptyClipboard.
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             wide.push(0);
-            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            let our_hg = alloc_hglobal(bytes);
+            let text_bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let our_hg = alloc_hglobal(text_bytes);
             if our_hg.is_null() {
                 return Err(WriteTextError::new(
                     WriteFailKind::Untouched,
@@ -1596,17 +1666,31 @@ mod platform {
                 ));
             }
 
+            let mut marker_wide: Vec<u16> = tag.encode_utf16().collect();
+            marker_wide.push(0);
+            let marker_bytes_raw =
+                std::slice::from_raw_parts(marker_wide.as_ptr() as *const u8, marker_wide.len() * 2);
+            let marker_hg = alloc_hglobal(marker_bytes_raw);
+            if marker_hg.is_null() {
+                GlobalFree(our_hg);
+                return Err(WriteTextError::new(
+                    WriteFailKind::Untouched,
+                    "не удалось подготовить память под метку операции — буфер не тронут",
+                ));
+            }
+
             let guard = match OpenClipboardGuard::open() {
                 Ok(g) => g,
                 Err(e) => {
                     GlobalFree(our_hg);
+                    GlobalFree(marker_hg);
                     return Err(WriteTextError::new(WriteFailKind::Untouched, e.to_string()));
                 }
             };
 
-            // Счётчик сверяем ВНУТРИ той же сессии OpenClipboard, в которой будем очистить буфер.
             if GetClipboardSequenceNumber() as u64 != snap.seq {
                 GlobalFree(our_hg);
+                GlobalFree(marker_hg);
                 return Err(WriteTextError::new(
                     WriteFailKind::Superseded,
                     "буфер обмена изменился между снимком и подменой — подмена отменена, чужие данные сохранены",
@@ -1615,6 +1699,7 @@ mod platform {
 
             if EmptyClipboard() == 0 {
                 GlobalFree(our_hg);
+                GlobalFree(marker_hg);
                 return Err(WriteTextError::new(
                     WriteFailKind::Untouched,
                     "EmptyClipboard не смог очистить временный буфер — запись отменена",
@@ -1623,7 +1708,7 @@ mod platform {
 
             if SetClipboardData(u32::from(CF_UNICODETEXT), our_hg).is_null() {
                 GlobalFree(our_hg);
-                // Пытаемся восстановить снимок в той же ещё открытой сессии буфера.
+                GlobalFree(marker_hg);
                 return match restore_in_open_session(snap) {
                     Ok(()) => Err(WriteTextError::new(
                         WriteFailKind::Restored,
@@ -1636,23 +1721,30 @@ mod platform {
                 };
             }
 
-            // Закрываем буфер до чтения счётчика, чтобы не брать промежуточное значение сессии.
-            drop(guard);
-            let our_seq = GetClipboardSequenceNumber() as u64;
-            if our_seq == snap.seq {
-                return Err(WriteTextError::new(
-                    WriteFailKind::RestoreFailed,
-                    "счётчик записи не увеличился после записи текста",
-                ));
+            // Текст уже передан системе (our_hg не освобождаем). Если метка не записалась — откатываем снимок.
+            if SetClipboardData(fmt_marker, marker_hg).is_null() {
+                GlobalFree(marker_hg);
+                return match restore_in_open_session(snap) {
+                    Ok(()) => Err(WriteTextError::new(
+                        WriteFailKind::Restored,
+                        "SetClipboardData не смог записать метку операции",
+                    )),
+                    Err(re) => Err(WriteTextError::new(
+                        WriteFailKind::RestoreFailed,
+                        format!("SetClipboardData не смог записать метку операции ({re})"),
+                    )),
+                };
             }
-            Ok(our_seq)
+
+            drop(guard); // CloseClipboard — после закрытия Windows досинтезирует CF_TEXT/CF_LOCALE, наши форматы остаются.
+            let our_seq = GetClipboardSequenceNumber() as u64;
+            Ok(WriteReceipt { seq: our_seq, tag })
         }
     }
 
-    /// Читает CF_UNICODETEXT в уже открытой сессии OpenClipboard с ограничением по GlobalSize.
-    unsafe fn read_text_in_open_session() -> Option<String> {
+    /// Читает UTF-16 строку из HGLOBAL в открытой сессии с ограничением по GlobalSize (без чтения за границей).
+    unsafe fn read_wide_handle_in_open_session(h: *mut c_void) -> Option<String> {
         unsafe {
-            let h = GetClipboardData(u32::from(CF_UNICODETEXT));
             if h.is_null() {
                 return None;
             }
@@ -1660,6 +1752,9 @@ mod platform {
             let size = GlobalSize(h);
             if size == 0 && GetLastError() != 0 {
                 return None;
+            }
+            if size < 2 {
+                return Some(String::new());
             }
             let p = GlobalLock(h);
             if p.is_null() {
@@ -1678,27 +1773,52 @@ mod platform {
         }
     }
 
-    /// Проверка владения буфером на Windows по содержимому, а не по счётчику: после CloseClipboard
-    /// Windows синтезирует CF_TEXT/CF_OEMTEXT/CF_LOCALE и фоновые службы делают записи, из-за чего
-    /// GetClipboardSequenceNumber растёт при неизменном тексте. OpenClipboardGuard делает паузы до 100 мс.
-    pub fn clipboard_contains_text(text: &str) -> bool {
-        match OpenClipboardGuard::open() {
-            Ok(guard) => {
-                let ok = unsafe { read_text_in_open_session() }.as_deref() == Some(text);
-                drop(guard);
-                ok
+    unsafe fn entry_matches_in_open_session(expected_text: &str, expected_tag: &str) -> bool {
+        unsafe {
+            let text_h = GetClipboardData(u32::from(CF_UNICODETEXT));
+            if read_wide_handle_in_open_session(text_h).as_deref() != Some(expected_text) {
+                return false;
             }
-            Err(_) => false,
+            let marker_h = GetClipboardData(marker_format_id());
+            read_wide_handle_in_open_session(marker_h).as_deref() == Some(expected_tag)
         }
     }
 
-    /// Восстанавливает снимок, только если в буфере всё ещё наш временный текст.
-    /// В открытой сессии OpenClipboard другие процессы не могут записать в буфер до CloseClipboard,
-    /// поэтому проверка текста и восстановление атомарны (не требуют сверки счётчика).
-    pub fn restore_clipboard_if_ours(snap: &ClipboardSnapshot, expected_text: &str) -> Result<bool, PasteError> {
+    /// Владение буфером на Windows: совпадают И наш временный текст, И уникальная метка операции в своём формате.
+    /// Системный синтез форматов и рост счётчика не мешают, а любая новая копия пользователя (даже того же текста)
+    /// очищает буфер и стирает метку — поэтому чужая копия не принимается за нашу.
+    pub fn our_entry_and_recent_seq(expected_text: &str, expected_tag: &str) -> Option<u64> {
+        match OpenClipboardGuard::open() {
+            Ok(guard) => {
+                let out = unsafe {
+                    if entry_matches_in_open_session(expected_text, expected_tag) {
+                        // Счётчик снимаем ВНУТРИ той же открытой сессии — пока она открыта, запись другими невозможна.
+                        Some(GetClipboardSequenceNumber() as u64)
+                    } else {
+                        None
+                    }
+                };
+                drop(guard);
+                out
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn clipboard_change_counter() -> Option<u64> {
+        Some(unsafe { GetClipboardSequenceNumber() as u64 })
+    }
+
+    /// Восстанавливает снимок, только если текст и метка нашей операции на месте. Проверка и восстановление
+    /// происходят внутри ОДНОЙ открытой сессии OpenClipboard — другой процесс не может вклиниться между ними.
+    pub fn restore_clipboard_if_ours(
+        snap: &ClipboardSnapshot,
+        expected_text: &str,
+        expected_tag: &str,
+    ) -> Result<bool, PasteError> {
         unsafe {
             let guard = OpenClipboardGuard::open().map_err(|e| PasteError::not_sent(e.to_string()))?;
-            if read_text_in_open_session().as_deref() != Some(expected_text) {
+            if !entry_matches_in_open_session(expected_text, expected_tag) {
                 drop(guard);
                 return Ok(false);
             }
