@@ -1,8 +1,10 @@
 use crate::hotkey::{HotkeyController, PRESETS};
 use crate::inject::{
     FocusTarget, PasteError, capture_focus_target, copy_to_clipboard, has_accessibility_permission,
-    open_accessibility_settings, paste_text_into_active_field, reveal_app_in_finder,
+    paste_text_into_active_field,
 };
+#[cfg(target_os = "macos")]
+use crate::inject::{open_accessibility_settings, reveal_app_in_finder};
 use crate::models::{DownloadProgress, HF_PAGE_URL, download_models, model_paths, models_ready};
 use crate::worker::{WorkerCmd, WorkerEvent, spawn_worker};
 use eframe::egui;

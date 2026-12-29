@@ -1224,10 +1224,9 @@ mod platform {
         windows_sys::core::GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
 
     // Слоты vtable по UIAutomationClient.idl (IUnknown = слоты 0..=2):
-    // IUIAutomation: CompareElements = 3, GetFocusedElement = 8.
+    // IUIAutomation: GetFocusedElement = 8.
     // IUIAutomationElement: GetRuntimeId = 4, get_CurrentControlType = 21.
     const SLOT_RELEASE: usize = 2;
-    const UIA_COMPARE_ELEMENTS_SLOT: usize = 3;
     const UIA_GET_FOCUSED_ELEMENT_SLOT: usize = 8;
     const ELEM_GET_RUNTIME_ID_SLOT: usize = 4;
     const ELEM_GET_CONTROL_TYPE_SLOT: usize = 21;
@@ -1430,7 +1429,7 @@ mod platform {
         capture_win_focus()
     }
 
-    fn focus_target_matches(saved: &FocusTargetInner, now: &FocusTargetInner) -> bool {
+    pub fn focus_target_matches(saved: &FocusTargetInner, now: &FocusTargetInner) -> bool {
         // Основная защита: вставка идёт в тот же процесс и то же активное окно, а не в другое приложение
         // и не в собственное окно TinyDictate (capture_win_focus отфильтровывает наш PID).
         if now.pid == 0 || now.pid != saved.pid || now.hwnd_foreground != saved.hwnd_foreground {
