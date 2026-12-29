@@ -79,6 +79,9 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          files: |
+            TinyDictate-*.zip
+            source-code.zip
           generate_release_notes: true
           body: |
             Офлайн-голосовой ввод текста в любое активное поле для macOS и Windows. Речь обрабатывается локально на компьютере, без облачных сервисов.
