@@ -6,6 +6,7 @@ pub mod hud;
 pub mod icons;
 pub mod inject;
 pub mod models;
+pub mod platform;
 pub mod text;
 pub mod tray;
 pub mod worker;

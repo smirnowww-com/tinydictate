@@ -118,12 +118,19 @@ cargo run --release --bin tinydictate-cli -- path/to/voice.wav ru
 
 В `.github/workflows/build.yml` настроена автоматическая сборка на раннерах `macos-14` и `windows-latest`. При пуше тега вида `v*` (например, `v0.1.1`) GitHub собирает архивы `TinyDictate-macOS.zip`, `TinyDictate-Windows-x64.zip` и архив исходников `source-code.zip`, после чего публикует их в GitHub Release. При недоступности macOS-раннеров выпуск остальных файлов не блокируется.
 
+### Проверки Pull Request
+
+Для каждого Pull Request в `main` workflow `.github/workflows/ci-pr.yml` запускает `cargo test --locked` на `macos-14` и `windows-latest`. Проверки информационные: в `main` изменения вливаются после ручной проверки на обеих платформах.
+
 ## Структура репозитория
 
-- `src/` — код приложения: иконка в трее/строке меню и меню выхода (`tray.rs`), захват звука (`audio.rs`), фоновый поток распознавания (`worker.rs`), загрузка моделей (`models.rs`), вставка и буфер обмена (`inject.rs`), автозапуск и `--hidden` (`autostart.rs`), окно и настройки (`app.rs`), горячие клавиши (`hotkey.rs`), склейка слов (`text.rs`).
+- `src/` — общий код приложения: окно и настройки (`app.rs`), захват звука (`audio.rs`), фоновый поток распознавания (`worker.rs`), загрузка моделей (`models.rs`), горячие клавиши (`hotkey.rs`), склейка слов (`text.rs`), иконки (`icons.rs` и `src/assets/`).
+- `src/inject/` — общая логика вставки и работы с буфером обмена (`mod.rs`) и её тесты (`tests.rs`).
+- `src/platform/macos/` и `src/platform/windows/` — код, специфичный для каждой ОС: вставка и фокус (`inject.rs`), нативный индикатор записи (`hud.rs`), автозапуск (`autostart.rs`), режим трея/Dock (`tray.rs`).
+- `src/tray.rs` — общий трей и меню выхода; `src/autostart.rs` и `src/hud.rs` — общие правила автозапуска (`--hidden`) и индикатора записи.
 - `vendor/tinyasr/` — исходники движка распознавания **без изменений** (коммит апстрима зафиксирован в `vendor/tinyasr/UPSTREAM.txt`).
 - `scripts/build-mac-app.sh` — сборка и ad-hoc подпись macOS-бандла.
-- `.github/workflows/build.yml` — сборка и публикация релизов.
+- `.github/workflows/build.yml` — сборка и публикация релизов; `.github/workflows/ci-pr.yml` — unit-тесты на macOS и Windows при Pull Request.
 - `AGENTS.md` — технические заметки о архитектуре и правилах проекта для разработчиков и инструментов.
 
 ## Лицензия и исходники (GPL-3.0)
