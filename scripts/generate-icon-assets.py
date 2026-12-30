@@ -106,6 +106,10 @@ def main() -> None:
 
     (ASSETS / "hud-frames-80.bgra").write_bytes(bytes(ring_bgra_all))
 
+    # 4b. Глиф микрофона для кнопки записи в главном окне (мятный с прозрачными прорезями лого)
+    mic_glyph = fit_square(render_svg(ASSETS / "mic-glyph.svg"), 256, fill=0.96)
+    (ASSETS / "mic-glyph-256.rgba").write_bytes(mic_glyph.tobytes())
+
     # 5. Полный AppIcon.icns для .app через системный iconutil
     with tempfile.TemporaryDirectory() as td:
         iconset = Path(td) / "AppIcon.iconset"
