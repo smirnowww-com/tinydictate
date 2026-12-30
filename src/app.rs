@@ -92,6 +92,8 @@ pub struct TinyDictateApp {
     /// Небольшая нативная иконка поверх экрана во время записи (не забирает фокус).
     recording_hud: crate::hud::RecordingHud,
     show_recording_hud: bool,
+    /// Момент последнего обновления непустого распознанного текста (для анимации индикатора без привязки к громкости).
+    last_speech_text_at: Instant,
 }
 
 impl Default for TinyDictateApp {
@@ -174,6 +176,7 @@ impl TinyDictateApp {
             last_autostart_check: Instant::now(),
             recording_hud: crate::hud::RecordingHud::new(),
             show_recording_hud: crate::hud::HUD_ENABLED_BY_DEFAULT,
+            last_speech_text_at: Instant::now() - Duration::from_secs(10),
         }
     }
 
@@ -289,6 +292,7 @@ impl TinyDictateApp {
             self.finishing = false;
             self.stop_via_hotkey = via_hotkey;
             self.focus_at_stop = None;
+            self.last_speech_text_at = Instant::now() - Duration::from_secs(10);
         }
     }
 
@@ -346,8 +350,12 @@ impl TinyDictateApp {
                     self.recording = true;
                     self.finishing = false;
                     self.live_text.clear();
+                    self.last_speech_text_at = Instant::now() - Duration::from_secs(10);
                 }
                 WorkerEvent::LiveText { text } => {
+                    if !text.trim().is_empty() {
+                        self.last_speech_text_at = Instant::now();
+                    }
                     self.live_text = text;
                 }
                 WorkerEvent::Finishing => {
@@ -462,11 +470,14 @@ impl TinyDictateApp {
             self.last_perm_check = Instant::now();
         }
 
-        self.recording_hud.set_visible(crate::hud::should_show_hud(
-            self.show_recording_hud,
-            self.recording,
-            self.finishing,
-        ));
+        let show_hud = crate::hud::should_show_hud(self.show_recording_hud, self.recording, self.finishing);
+        let speech_now = show_hud
+            && crate::hud::is_speech_active(
+                self.last_speech_text_at,
+                Instant::now(),
+                Duration::from_millis(crate::hud::SPEECH_HOLD_MS),
+            );
+        self.recording_hud.sync(show_hud, speech_now);
 
         ctx.request_repaint_after(Duration::from_millis(60));
     }

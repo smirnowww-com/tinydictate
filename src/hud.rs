@@ -1,30 +1,39 @@
-//! Маленькая иконка записи поверх экрана (индикатор «идёт запись»).
+//! Индикатор записи поверх экрана: микрофон с нашим логотипом внутри капсулы и пульс бордера.
+//!
+//! Анимация (выбор Макса):
+//! - Анимация — пульс мятного кольца по контуру скруглённого квадрата с постоянным ритмом
+//!   (16 кадров по ~65 мс ≈ 1,04 с на цикл). НЕ зависит от громкости голоса.
+//! - Анимация идёт только пока идёт речь/распознавание слов (`LiveText` обновлялся недавно,
+//!   окно удержания `SPEECH_HOLD_MS`). В тишине окно переключается на кадр 0 (чистый значок
+//!   без кольца) и больше не перерисовывается — нулевая нагрузка в простое.
 //!
 //! Принцип «не сломать текущий функционал»:
 //! - Окно создаётся ОДИН раз скрытым, дальше только показывается/прячется — без пересоздания.
 //! - Окно НИКОГДА не активирует TinyDictate и НЕ забирает фокус клавиатуры:
-//!   * macOS: бордерлесс `NSWindow` без права стать key-window, показ через `orderFrontRegardless`
-//!     (не меняет ни активное приложение, ни фокусный элемент), клики сквозные (`ignoresMouseEvents`).
+//!   * macOS: бордерлесс `NSWindow` без права стать key-window, показ через `orderFrontRegardless`,
+//!     смена кадра — только `setImage:` у `NSImageView` (окно не трогает фокус/уровень/позицию),
+//!     клики сквозные (`ignoresMouseEvents`), `hidesOnDeactivate = false`.
 //!   * Windows: `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`,
-//!     показ через `ShowWindow(SW_SHOWNOACTIVATE)` + `SetWindowPos(... SWP_NOACTIVATE)` — окно
-//!     никогда не становится `GetForegroundWindow` и не ловит клики мыши.
-//! - Окно не трогает главное окно egui/winit и не участвует в его логике трея/минимизации.
+//!     показ через `SW_SHOWNOACTIVATE` + `SetWindowPos(... SWP_NOACTIVATE)`, смена кадра — только
+//!     обновление пикселей слоистого окна (`UpdateLayeredWindow` с `pptdst = NULL`, позиция не меняется).
 //! - Перед захватом цели вставки (`stop_recording` -> `capture_focus_target`) иконка принудительно скрывается.
-//!
-//! Настройка внешнего вида и положения — только константы ниже + ассеты в `src/assets/`:
-//! - Картинка: `src/assets/hud-icon-256.png` (Mac) и `src/assets/hud-win-80.bgra` (Windows),
-//!   пересобираются скриптом `scripts/generate-icon-assets.py`.
-//! - Размер: `HUD_SIZE_PT` (Mac, логические пункты) и размер битмапа на Windows (80 px в скрипте).
 
 /// Индикатор включён по умолчанию; в окне настроек есть галочка отключения без пересборки.
 pub const HUD_ENABLED_BY_DEFAULT: bool = true;
-/// Размер окна индикатора на macOS в логических пунктах (на Retina даёт 2x чёткость).
+/// Сколько мс после последнего изменения распознанного текста анимация считается активной.
+pub const SPEECH_HOLD_MS: u64 = 1300;
+/// Шаг покадровой анимации в мс.
+pub const FRAME_INTERVAL_MS: u64 = 65;
+/// Всего кадров в цикле пульса (кадр 0 — без кольца, чистый значок для тишины).
+pub const HUD_FRAME_COUNT: usize = 16;
+
+/// Размер окна индикатора на macOS в логических пунктах.
 #[cfg(target_os = "macos")]
 pub const HUD_SIZE_PT: f64 = 80.0;
-/// Размер окна индикатора на Windows в физических пикселях (совпадает с битмапом 80x80).
+/// Размер окна индикатора на Windows в физических пикселях (совпадает с битмапом кадра 80x80).
 #[cfg(windows)]
 pub const HUD_SIZE_PX: i32 = 80;
-/// Сдвиг от точного центра экрана (можно изменить, чтобы сместить индикатор).
+/// Сдвиг от центра рабочей области экрана с курсором (0, 0 — ровно по центру).
 pub const HUD_OFFSET_X: f64 = 0.0;
 pub const HUD_OFFSET_Y: f64 = 0.0;
 
@@ -33,9 +42,27 @@ pub fn should_show_hud(enabled: bool, recording: bool, finishing: bool) -> bool 
     enabled && recording && !finishing
 }
 
+/// Речь считается активной (для анимации), если распознанный текст недавно обновлялся.
+pub fn is_speech_active(last_text_update: std::time::Instant, now: std::time::Instant, hold: std::time::Duration) -> bool {
+    now.saturating_duration_since(last_text_update) <= hold
+}
+
+/// Чистый переход номера кадра: в тишине — кадр 0 (без кольца), при анимации — следующий по кругу по таймеру.
+fn next_frame(current: usize, animate: bool, tick_due: bool) -> usize {
+    if !animate {
+        0
+    } else if tick_due {
+        (current + 1) % HUD_FRAME_COUNT
+    } else {
+        current
+    }
+}
+
 pub struct RecordingHud {
     window: Option<imp::HudWindow>,
     is_shown: bool,
+    frame_idx: usize,
+    last_frame_at: std::time::Instant,
 }
 
 impl RecordingHud {
@@ -44,28 +71,59 @@ impl RecordingHud {
         Self {
             window: imp::HudWindow::create(),
             is_shown: false,
+            frame_idx: 0,
+            last_frame_at: std::time::Instant::now(),
         }
     }
 
-    /// Синхронизирует видимость с состоянием записи. При неизменном состоянии ничего не вызывает ОС.
-    pub fn set_visible(&mut self, visible: bool) {
-        if visible == self.is_shown {
+    /// Синхронизирует показ и кадр анимации. В неизменном состоянии не дёргает нативное окно лишний раз.
+    pub fn sync(&mut self, visible: bool, animate: bool) {
+        let Some(w) = self.window.as_ref() else {
+            self.is_shown = visible;
+            return;
+        };
+
+        if !visible {
+            if self.is_shown {
+                w.hide();
+                self.is_shown = false;
+            }
+            if self.frame_idx != 0 {
+                self.frame_idx = 0;
+                w.apply_frame(0);
+            }
             return;
         }
-        if let Some(w) = self.window.as_ref() {
-            if visible {
-                w.show_centered();
-            } else {
-                w.hide();
-            }
+
+        if !self.is_shown {
+            // Перед показом гарантируем чистый статичный кадр (без кольца).
+            self.frame_idx = 0;
+            w.apply_frame(0);
+            w.show_centered();
+            self.is_shown = true;
+            self.last_frame_at = std::time::Instant::now();
+            return;
         }
-        self.is_shown = visible;
+
+        let tick_due = self.last_frame_at.elapsed() >= std::time::Duration::from_millis(FRAME_INTERVAL_MS);
+        let next = next_frame(self.frame_idx, animate, tick_due);
+        if next != self.frame_idx {
+            self.frame_idx = next;
+            w.apply_frame(next);
+        }
+        if animate && tick_due {
+            self.last_frame_at = std::time::Instant::now();
+        }
     }
 
     /// Принудительно скрывает индикатор немедленно (вызывается ДО захвата цели вставки при остановке).
     pub fn hide_now(&mut self) {
         if let Some(w) = self.window.as_ref() {
             w.hide();
+            if self.frame_idx != 0 {
+                self.frame_idx = 0;
+                w.apply_frame(0);
+            }
         }
         self.is_shown = false;
     }
@@ -80,9 +138,6 @@ impl Default for RecordingHud {
 impl Drop for RecordingHud {
     fn drop(&mut self) {
         self.hide_now();
-        if let Some(w) = self.window.take() {
-            w.destroy();
-        }
     }
 }
 
@@ -91,7 +146,7 @@ impl Drop for RecordingHud {
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{HUD_OFFSET_X, HUD_OFFSET_Y, HUD_SIZE_PT};
+    use super::{HUD_FRAME_COUNT, HUD_OFFSET_X, HUD_OFFSET_Y, HUD_SIZE_PT};
     use std::ffi::{c_char, c_void};
 
     type Id = *mut c_void;
@@ -130,6 +185,25 @@ mod imp {
         unsafe { sel_registerName(name.as_ptr()) }
     }
 
+    pub(super) const FRAME_PNGS: [&[u8]; HUD_FRAME_COUNT] = [
+        include_bytes!("assets/hud-frames/f00.png"),
+        include_bytes!("assets/hud-frames/f01.png"),
+        include_bytes!("assets/hud-frames/f02.png"),
+        include_bytes!("assets/hud-frames/f03.png"),
+        include_bytes!("assets/hud-frames/f04.png"),
+        include_bytes!("assets/hud-frames/f05.png"),
+        include_bytes!("assets/hud-frames/f06.png"),
+        include_bytes!("assets/hud-frames/f07.png"),
+        include_bytes!("assets/hud-frames/f08.png"),
+        include_bytes!("assets/hud-frames/f09.png"),
+        include_bytes!("assets/hud-frames/f10.png"),
+        include_bytes!("assets/hud-frames/f11.png"),
+        include_bytes!("assets/hud-frames/f12.png"),
+        include_bytes!("assets/hud-frames/f13.png"),
+        include_bytes!("assets/hud-frames/f14.png"),
+        include_bytes!("assets/hud-frames/f15.png"),
+    ];
+
     unsafe fn msg_id_0(obj: Id, s: Sel) -> Id {
         let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s) }
@@ -150,7 +224,7 @@ mod imp {
         let f: unsafe extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, a) }
     }
-    unsafe fn msg_void_1_rect(obj: Id, s: Sel, r: NSRect) -> Id {
+    unsafe fn msg_init_rect(obj: Id, s: Sel, r: NSRect) -> Id {
         let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, r) }
     }
@@ -179,6 +253,8 @@ mod imp {
 
     pub struct HudWindow {
         ns_window: Id,
+        image_view: Id,
+        images: Vec<Id>,
     }
 
     impl HudWindow {
@@ -193,7 +269,6 @@ mod imp {
                     return None;
                 }
 
-                // Создаём бордерлесс NSWindow: styleMask=0 (Borderless) — у него по умолчанию canBecomeKeyWindow = NO.
                 let content_rect = NSRect {
                     origin: NSPoint { x: 0.0, y: 0.0 },
                     size: NSSize { width: HUD_SIZE_PT, height: HUD_SIZE_PT },
@@ -216,31 +291,47 @@ mod imp {
                 msg_void_1_isize(win, sel(c"setLevel:"), 25);
                 // Мышь проходит сквозь иконку — индикатор никогда не перехватит клик или фокус мыши.
                 msg_void_1_bool(win, sel(c"setIgnoresMouseEvents:"), 1);
-                // Критично: иначе AppKit прячет окно при деактивации нашего приложения (а оно активно у целевой программы!).
+                // Иначе AppKit прячет окно при деактивации нашего приложения.
                 msg_void_1_bool(win, sel(c"setHidesOnDeactivate:"), 0);
-                // NSWindowCollectionBehaviorCanJoinAllSpaces (1) — видна на текущем рабочем столе Spaces.
+                // NSWindowCollectionBehaviorCanJoinAllSpaces (1).
                 msg_void_1_usize(win, sel(c"setCollectionBehavior:"), 1);
 
-                let png = include_bytes!("assets/hud-icon-256.png");
-                let data = msg_data_with_bytes(data_cls, png.as_ptr(), png.len());
-                if !data.is_null() {
+                // Заранее декодируем все 16 PNG-кадров в NSImage один раз при создании окна.
+                let mut images: Vec<Id> = Vec::with_capacity(HUD_FRAME_COUNT);
+                for png in FRAME_PNGS {
+                    let data = msg_data_with_bytes(data_cls, png.as_ptr(), png.len());
+                    if data.is_null() {
+                        return None;
+                    }
                     let img_alloc = msg_id_0(img_cls, sel(c"alloc"));
                     let f_init_img: unsafe extern "C" fn(Id, Sel, Id) -> Id =
                         std::mem::transmute(objc_msgSend as *const ());
                     let image = f_init_img(img_alloc, sel(c"initWithData:"), data);
-                    if !image.is_null() {
-                        let view_alloc = msg_id_0(view_cls, sel(c"alloc"));
-                        let view = msg_void_1_rect(view_alloc, sel(c"initWithFrame:"), content_rect);
-                        if !view.is_null() {
-                            msg_void_1_id(view, sel(c"setImage:"), image);
-                            // NSImageScaleProportionallyUpOrDown = 3 (2 = NSImageScaleNone — обрезает угол 256pt PNG).
-                            msg_void_1_isize(view, sel(c"setImageScaling:"), 3);
-                            msg_void_1_id(win, sel(c"setContentView:"), view);
-                        }
+                    if image.is_null() {
+                        return None;
                     }
+                    images.push(image);
                 }
 
-                Some(Self { ns_window: win })
+                let view_alloc = msg_id_0(view_cls, sel(c"alloc"));
+                let view = msg_init_rect(view_alloc, sel(c"initWithFrame:"), content_rect);
+                if view.is_null() {
+                    return None;
+                }
+                msg_void_1_id(view, sel(c"setImage:"), images[0]);
+                // NSImageScaleProportionallyUpOrDown = 3.
+                msg_void_1_isize(view, sel(c"setImageScaling:"), 3);
+                msg_void_1_id(win, sel(c"setContentView:"), view);
+
+                Some(Self { ns_window: win, image_view: view, images })
+            }
+        }
+
+        /// Меняет только картинку внутри NSImageView — окно, фокус и уровень не трогаются.
+        pub fn apply_frame(&self, frame_idx: usize) {
+            let idx = frame_idx.min(self.images.len().saturating_sub(1));
+            if let Some(&img) = self.images.get(idx) {
+                unsafe { msg_void_1_id(self.image_view, sel(c"setImage:"), img) };
             }
         }
 
@@ -263,12 +354,6 @@ mod imp {
                 let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
                 f(self.ns_window, sel(c"orderOut:"), std::ptr::null_mut());
             }
-        }
-
-        pub fn destroy(self) {
-            self.hide();
-            // Сам NSWindow намеренно оставляем под контролем ОС до завершения процесса (живёт один инстанс приложения).
-            std::mem::forget(self);
         }
     }
 
@@ -298,7 +383,6 @@ mod imp {
                     }
                 }
             }
-            // Fallback: главный экран (visibleFrame без строки меню/Dock).
             if !screen_cls.is_null() {
                 let main_s = msg_id_0(screen_cls, sel(c"mainScreen"));
                 if !main_s.is_null() {
@@ -330,13 +414,13 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
 mod imp {
-    use super::{HUD_OFFSET_X, HUD_OFFSET_Y, HUD_SIZE_PX};
+    use super::{HUD_FRAME_COUNT, HUD_OFFSET_X, HUD_OFFSET_Y, HUD_SIZE_PX};
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MONITORINFO,
-        MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC, SelectObject,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
+        MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -352,12 +436,19 @@ mod imp {
         b'W' as u16, b'n' as u16, b'd' as u16, 0,
     ];
 
+    pub(super) const FRAME_STRIDE: usize = (HUD_SIZE_PX as usize) * (HUD_SIZE_PX as usize) * 4;
+    pub(super) const ALL_FRAMES: &[u8] = include_bytes!("assets/hud-frames-80.bgra");
+
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
     pub struct HudWindow {
         hwnd: HWND,
+        mem_dc: HDC,
+        hbitmap: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits: *mut c_void,
     }
 
     impl HudWindow {
@@ -378,7 +469,6 @@ mod imp {
                     lpszClassName: CLASS_NAME.as_ptr(),
                     hIconSm: std::ptr::null_mut(),
                 };
-                // Если класс уже зарегистрирован — RegisterClassExW вернёт 0, CreateWindowExW всё равно сработает.
                 let _ = RegisterClassExW(&wc);
 
                 let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
@@ -400,27 +490,17 @@ mod imp {
                     return None;
                 }
 
-                let hud = Self { hwnd };
-                if !hud.upload_bitmap() {
-                    DestroyWindow(hwnd);
-                    return None;
-                }
-                Some(hud)
-            }
-        }
-
-        /// Загружает готовый premultiplied BGRA буфер в слоистое окно один раз при создании.
-        unsafe fn upload_bitmap(&self) -> bool {
-            const BMP: &[u8] = include_bytes!("assets/hud-win-80.bgra");
-            unsafe {
+                // Постоянная DIB-секция на всю жизнь окна: кадры копируются прямо в её память.
                 let screen_dc = GetDC(std::ptr::null_mut());
                 if screen_dc.is_null() {
-                    return false;
+                    DestroyWindow(hwnd);
+                    return None;
                 }
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 if mem_dc.is_null() {
                     ReleaseDC(std::ptr::null_mut(), screen_dc);
-                    return false;
+                    DestroyWindow(hwnd);
+                    return None;
                 }
 
                 let mut bmi: BITMAPINFO = std::mem::zeroed();
@@ -431,23 +511,45 @@ mod imp {
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
-                    biSizeImage: BMP.len() as u32,
+                    biSizeImage: FRAME_STRIDE as u32,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
                     biClrImportant: 0,
                 };
                 let mut bits: *mut c_void = std::ptr::null_mut();
-                let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-                if hbm.is_null() || bits.is_null() {
+                let hbitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if hbitmap.is_null() || bits.is_null() {
+                    if !hbitmap.is_null() {
+                        DeleteObject(hbitmap as HGDIOBJ);
+                    }
                     DeleteDC(mem_dc);
                     ReleaseDC(std::ptr::null_mut(), screen_dc);
-                    return false;
+                    DestroyWindow(hwnd);
+                    return None;
                 }
 
-                std::ptr::copy_nonoverlapping(BMP.as_ptr(), bits as *mut u8, BMP.len());
-                let prev_obj = SelectObject(mem_dc, hbm as HGDIOBJ);
+                let prev_obj = SelectObject(mem_dc, hbitmap as HGDIOBJ);
+                let hud = Self { hwnd, mem_dc, hbitmap, prev_obj, bits };
+                if !hud.push_frame_to_os(0) {
+                    return None; // Drop для hud корректно очистит GDI и HWND один раз
+                }
+                Some(hud)
+            }
+        }
 
+        /// Заливает кадр в DIB и обновляет слоистое окно. Позицию не трогает: `pptdst = NULL` в `UpdateLayeredWindow`.
+        fn push_frame_to_os(&self, frame_idx: usize) -> bool {
+            unsafe {
+                let idx = frame_idx.min(HUD_FRAME_COUNT - 1);
+                let start = idx * FRAME_STRIDE;
+                let src = &ALL_FRAMES[start..start + FRAME_STRIDE];
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.bits as *mut u8, FRAME_STRIDE);
+
+                let screen_dc = GetDC(std::ptr::null_mut());
+                if screen_dc.is_null() {
+                    return false;
+                }
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
@@ -456,30 +558,29 @@ mod imp {
                 };
                 let size = SIZE { cx: HUD_SIZE_PX, cy: HUD_SIZE_PX };
                 let src_pt = POINT { x: 0, y: 0 };
-                let dst_pt = POINT { x: 0, y: 0 };
                 let ok = UpdateLayeredWindow(
                     self.hwnd,
                     screen_dc,
-                    &dst_pt,
+                    std::ptr::null(), // позиция задаётся только через SetWindowPos
                     &size,
-                    mem_dc,
+                    self.mem_dc,
                     &src_pt,
                     0,
                     &blend,
                     ULW_ALPHA,
                 ) != 0;
-
-                SelectObject(mem_dc, prev_obj);
-                DeleteObject(hbm as HGDIOBJ);
-                DeleteDC(mem_dc);
                 ReleaseDC(std::ptr::null_mut(), screen_dc);
                 ok
             }
         }
 
+        pub fn apply_frame(&self, frame_idx: usize) {
+            self.push_frame_to_os(frame_idx);
+        }
+
         pub fn show_centered(&self) {
             unsafe {
-                let (x, y) = monitor_work_center(self.hwnd);
+                let (x, y) = monitor_work_center();
                 // SW_SHOWNOACTIVATE + SWP_NOACTIVATE — ни один вызов не может активировать наше окно.
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 SetWindowPos(
@@ -500,29 +601,45 @@ mod imp {
             }
         }
 
-        pub fn destroy(self) {
+        /// Освобождает GDI-ресурсы и уничтожает HWND (вызывается из Drop).
+        fn cleanup(&mut self) {
             unsafe {
+                if self.hwnd.is_null() {
+                    return;
+                }
                 ShowWindow(self.hwnd, SW_HIDE);
+                if !self.prev_obj.is_null() {
+                    SelectObject(self.mem_dc, self.prev_obj);
+                    self.prev_obj = std::ptr::null_mut();
+                }
+                if !self.hbitmap.is_null() {
+                    DeleteObject(self.hbitmap as HGDIOBJ);
+                    self.hbitmap = std::ptr::null_mut();
+                }
+                if !self.mem_dc.is_null() {
+                    DeleteDC(self.mem_dc);
+                    self.mem_dc = std::ptr::null_mut();
+                }
                 DestroyWindow(self.hwnd);
+                self.hwnd = std::ptr::null_mut();
             }
-            std::mem::forget(self);
         }
     }
 
     impl Drop for HudWindow {
         fn drop(&mut self) {
-            self.hide();
+            self.cleanup();
         }
     }
 
-    unsafe fn monitor_work_center(_hwnd: HWND) -> (i32, i32) {
+    unsafe fn monitor_work_center() -> (i32, i32) {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
             let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
             let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if hmon != std::ptr::null_mut() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
                 let r = mi.rcWork;
                 let x = (r.left + r.right) / 2 - HUD_SIZE_PX / 2 + HUD_OFFSET_X as i32;
                 let y = (r.top + r.bottom) / 2 - HUD_SIZE_PX / 2 + HUD_OFFSET_Y as i32;
@@ -536,6 +653,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn hud_visibility_only_during_active_recording() {
@@ -543,5 +661,41 @@ mod tests {
         assert!(!should_show_hud(true, true, true), "во время финального распознавания иконка уже не показывается");
         assert!(!should_show_hud(true, false, false), "после остановки иконка скрыта");
         assert!(!should_show_hud(false, true, false), "галочка отключения выключает индикатор даже при записи");
+    }
+
+    #[test]
+    fn speech_animation_stops_after_hold_window() {
+        let now = Instant::now();
+        let hold = Duration::from_millis(SPEECH_HOLD_MS);
+        assert!(is_speech_active(now, now, hold), "только что распознано слово — анимация идёт");
+        assert!(is_speech_active(now, now + Duration::from_millis(SPEECH_HOLD_MS), hold));
+        assert!(
+            !is_speech_active(now, now + Duration::from_millis(SPEECH_HOLD_MS + 1), hold),
+            "после окна удержания — тишина, анимация стоит"
+        );
+    }
+
+    #[test]
+    fn frame_state_static_in_silence_and_cycles_in_speech() {
+        assert_eq!(next_frame(9, false, true), 0, "при остановке анимации сразу возвращаемся на статичный кадр 0");
+        assert_eq!(next_frame(9, false, false), 0);
+        assert_eq!(next_frame(5, true, false), 5, "между тиками таймера кадр не меняется");
+        assert_eq!(next_frame(5, true, true), 6, "по таймеру кадр двигается вперёд");
+        assert_eq!(next_frame(HUD_FRAME_COUNT - 1, true, true), 0, "после последнего кадра цикл идёт с начала");
+    }
+
+    #[test]
+    fn embedded_frames_buffers_have_full_length() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(imp::FRAME_PNGS.len(), HUD_FRAME_COUNT);
+            for p in imp::FRAME_PNGS {
+                assert!(!p.is_empty());
+            }
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(imp::ALL_FRAMES.len(), HUD_FRAME_COUNT * imp::FRAME_STRIDE);
+        }
     }
 }

@@ -63,11 +63,48 @@ def main() -> None:
     mac_tray.putalpha(t_mask)
     (ASSETS / "tray-mac-64.rgba").write_bytes(mac_tray.tobytes())
 
-    # 4. Иконка для нативного HUD на экране: PNG 256x256 (AppKit декодирует сам) и BGRA 80x80 (Win32)
-    hud_img = fit_square(badge, 256, fill=1.0)
-    hud_img.save(ASSETS / "hud-icon-256.png", format="PNG", optimize=True)
-    hud_win = fit_square(badge, 80, fill=1.0)
-    (ASSETS / "hud-win-80.bgra").write_bytes(premultiplied_bgra(hud_win))
+    # 4. Индикатор записи на экране (HUD): 16 кадров пульса бордера из hud-icon.svg.
+    # Кадр 0 имеет нулевую прозрачность кольца — это чистая статичная иконка для тишины.
+    import math
+    hud_base = (ASSETS / "hud-icon.svg").read_text()
+    frames_dir = ASSETS / "hud-frames"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    frames_dir.mkdir()
+
+    ring_bgra_all = bytearray()
+    with tempfile.TemporaryDirectory() as td:
+        for i in range(16):
+            t_wave = 0.5 - 0.5 * math.cos(2 * math.pi * i / 16)
+            op = 0.0 if i == 0 else 0.88 * t_wave
+            sw = 6.0 + 6.0 * t_wave
+            inset = 124.0 - 6.0 * t_wave
+            ring = (
+                f'<rect x="{inset:.2f}" y="{inset:.2f}" width="{1024 - 2 * inset:.2f}" height="{1024 - 2 * inset:.2f}" '
+                f'rx="182" fill="none" stroke="#5EEAD4" stroke-width="{sw:.2f}" stroke-opacity="{op:.3f}"/>'
+            )
+            svg = hud_base.replace("</svg>", ring + "\n</svg>")
+            svg_path = Path(td) / f"frame-{i:02d}.svg"
+            png_path = Path(td) / f"frame-{i:02d}.png"
+            svg_path.write_text(svg)
+            subprocess.run([
+                str(CHROME), "--headless", "--no-first-run", "--no-default-browser-check",
+                "--disable-gpu", "--hide-scrollbars", "--window-size=1024,1024",
+                "--default-background-color=00000000", f"--screenshot={png_path}", f"file://{svg_path}",
+            ], check=True, capture_output=True, timeout=60)
+            full_im = Image.open(png_path).convert("RGBA")
+            # Сохраняем PNG 256x256 для macOS (с полями squircle, как раньше)
+            im_256 = full_im.resize((256, 256), Image.Resampling.LANCZOS)
+            im_256.save(frames_dir / f"f{i:02d}.png", format="PNG", optimize=True)
+            if i == 0:
+                im_256.save(ASSETS / "hud-icon-256.png", format="PNG", optimize=True)
+            # Для Windows — плотный 80x80 premultiplied BGRA кадр (смотрим точный размер squircle)
+            bbox = full_im.getbbox()
+            badge_only = full_im.crop(bbox) if bbox else full_im
+            im_80 = fit_square(badge_only, 80, fill=1.0)
+            ring_bgra_all += premultiplied_bgra(im_80)
+
+    (ASSETS / "hud-frames-80.bgra").write_bytes(bytes(ring_bgra_all))
 
     # 5. Полный AppIcon.icns для .app через системный iconutil
     with tempfile.TemporaryDirectory() as td:
