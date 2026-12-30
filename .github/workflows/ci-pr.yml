@@ -1,0 +1,33 @@
+name: CI (PR checks)
+
+# Информационные проверки на каждый Pull Request в main:
+# компиляция и unit-тесты на macOS и Windows. Артефакты здесь не собираются
+# (релизная сборка остаётся в build.yml).
+# Чеки не сделаны обязательными (required) в защите ветки main:
+# в main вливаем только после ручной проверки на обеих платформах.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
