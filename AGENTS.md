@@ -24,6 +24,7 @@
 
 - `main.rs` → `lib.rs` (`run_gui()`) → `app.rs`: окно `eframe/egui 0.38`. `App::logic()` вызывает `poll(ctx)` (опрос каналов событий каждые 60 мс), `App::ui()` рисует панель.
   - `HotkeyController` создаётся **на главном потоке** в `App::new` (требование крейта `global-hotkey`).
+  - Всё содержимое главного окна обёрнуто в вертикальный `ScrollArea` через `draw_main_scrollable` (стабильный `id_salt("main_window_scroll")`, `auto_shrink([false, false])`): при малой высоте окна нижние кнопки и плашки доступны прокруткой на macOS и Windows. Тест `main_content_scrolls_vertically_in_small_window` проверяет прокрутку колесом мыши.
   - Ошибки фоновой вставки передаются в UI через канал `paste_err_tx`/`paste_err_rx` в поле `status_note`.
   - Два режима вывода текста: `auto_paste = true` (авто-`Cmd/Ctrl+V`, требует Accessibility/«Обход защиты» на macOS) и `auto_paste = false` (просто копирует результат в буфер обмена, пользователь жмёт вставку сам — **никаких специальных разрешений на Windows и «Обхода защиты» на macOS не нужно, только микрофон**).
 - `worker.rs`: фоновый поток, владеет `Option<Models>` и живёт всю сессию. `Session` создаётся **внутри** `run_live_session` (потому что ссылается на `&Models` — избегаем self-referential структур и лайфтаймов). Команды `StartRecording`, `StopRecording`, `LoadModels`; события `LiveText`, `DictationFinished` и др.

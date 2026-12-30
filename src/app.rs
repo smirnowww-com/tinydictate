@@ -858,9 +858,22 @@ impl eframe::App for TinyDictateApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw(ui);
+            draw_main_scrollable(ui, |ui| self.draw(ui));
         });
     }
+}
+
+/// Вертикальная прокрутка содержимого главного окна: если окно не растянуто по высоте,
+/// кнопки и нижние блоки (предупреждения, настройки, лицензия) можно пролистать.
+/// Один виджет egui работает и на macOS (трекпад/колесо), и на Windows (колесо/ползунок).
+fn draw_main_scrollable(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    egui::ScrollArea::vertical()
+        .id_salt("main_window_scroll")
+        .auto_shrink([false, false])
+        .show(ui, add_contents)
 }
 
 #[cfg(test)]
@@ -916,5 +929,54 @@ mod tests {
             assert!(avail_right <= width);
             drop(output);
         }
+    }
+
+    #[test]
+    fn main_content_scrolls_vertically_in_small_window() {
+        let ctx = egui::Context::default();
+        let run_frame = |dt: f64, scroll_delta: f32| -> (f32, f32, f32) {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(320.0, 180.0))];
+            if scroll_delta != 0.0 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: egui::vec2(0.0, scroll_delta),
+                    modifiers: egui::Modifiers::default(),
+                    phase: egui::TouchPhase::Move,
+                });
+            }
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0))),
+                events,
+                ..Default::default()
+            };
+            input.time = Some(dt);
+            let mut offset_y = 0.0_f32;
+            let mut content_h = 0.0_f32;
+            let mut inner_h = 0.0_f32;
+            let mut output = ctx.run_ui(input, |root_ui| {
+                let out = draw_main_scrollable(root_ui, |ui| {
+                    ui.add_space(1200.0);
+                });
+                offset_y = out.state.clamped_offset().y;
+                content_h = out.content_size.y;
+                inner_h = out.inner_rect.height();
+            });
+            output.textures_delta.clear();
+            drop(output);
+            (offset_y, content_h, inner_h)
+        };
+
+        let (off0, ch, ih) = run_frame(0.0, 0.0);
+        assert_eq!(off0, 0.0, "в начале прокрутка наверху");
+        assert!(ch > ih, "контент выше маленького окна — скролл нужен и доступен");
+
+        // Колесо мыши вниз + ~15 кадров плавного скролла (как реальная прокрутка в окне).
+        run_frame(0.016, -240.0);
+        let mut off = 0.0;
+        for i in 2..20 {
+            (off, _, _) = run_frame(0.016 * i as f64, 0.0);
+        }
+        assert!(off > 1.0, "после прокрутки колесом мыши контент прокрутился вниз (offset={off})");
     }
 }
