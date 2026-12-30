@@ -116,11 +116,11 @@ cargo run --release --bin tinydictate-cli -- path/to/voice.wav ru
 
 ### Сборка релизов через GitHub Actions
 
-В `.github/workflows/build.yml` настроена автоматическая сборка на раннерах `macos-14` и `windows-latest`. При пуше тега вида `v*` (например, `v0.1.1`) GitHub собирает архивы `TinyDictate-macOS.zip`, `TinyDictate-Windows-x64.zip` и архив исходников `source-code.zip`, после чего публикует их в GitHub Release. При недоступности macOS-раннеров выпуск остальных файлов не блокируется.
+В `.github/workflows/build.yml` настроена автоматическая сборка на раннерах `macos-15` и `windows-latest`. При пуше тега вида `v*` (например, `v0.1.1`) GitHub собирает архивы `TinyDictate-macOS.zip`, `TinyDictate-Windows-x64.zip` и архив исходников `source-code.zip`, после чего публикует их в GitHub Release. При недоступности macOS-раннеров выпуск остальных файлов не блокируется.
 
 ### Проверки Pull Request
 
-Для каждого Pull Request в `main` workflow `.github/workflows/ci-pr.yml` запускает `cargo test --locked` на `macos-14` и `windows-latest`. Проверки информационные: в `main` изменения вливаются после ручной проверки на обеих платформах.
+Для каждого Pull Request в `main` workflow `.github/workflows/ci-pr.yml` запускает `cargo test --locked` на `macos-15` и `windows-latest`. Проверки информационные: в `main` изменения вливаются после ручной проверки на обеих платформах.
 
 ## Структура репозитория
 
