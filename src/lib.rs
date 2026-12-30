@@ -2,6 +2,8 @@ pub mod app;
 pub mod autostart;
 pub mod audio;
 pub mod hotkey;
+pub mod hud;
+pub mod icons;
 pub mod inject;
 pub mod models;
 pub mod text;
@@ -21,7 +23,8 @@ pub fn run_gui() -> eframe::Result {
             .with_title("TinyDictate")
             .with_inner_size([780.0, 680.0])
             .with_min_inner_size([680.0, 560.0])
-            .with_visible(!start_hidden),
+            .with_visible(!start_hidden)
+            .with_icon(crate::icons::window_icon_data()),
         ..Default::default()
     };
 

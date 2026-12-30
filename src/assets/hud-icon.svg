@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+    <mask id="capCut">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      
+    <g transform="translate(0, 6)">
+      <path d="M 468 314 V 462 Q 468 510 516 510 H 538" fill="none" stroke="black" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 414 380 H 522" fill="none" stroke="black" stroke-width="34" stroke-linecap="round"/>
+      <rect x="564" y="394" width="26" height="80" rx="13" fill="black" stroke="none"/>
+      <rect x="602" y="412" width="26" height="44" rx="13" fill="black" stroke="none"/>
+    </g>
+    </mask>
+  </defs>
+  <rect x="112" y="112" width="800" height="800" rx="188" fill="url(#bg)"/>
+  <rect x="364" y="252" width="296" height="332" rx="122" fill="#5EEAD4" mask="url(#capCut)"/>
+  <g fill="none" stroke="#5EEAD4" stroke-width="34" stroke-linecap="round">
+    <path d="M 290 412 A 222 222 0 0 0 734 412"/>
+    <path d="M 512 634 V 754"/>
+    <path d="M 422 754 H 602"/>
+  </g>
+</svg>

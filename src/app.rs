@@ -89,6 +89,11 @@ pub struct TinyDictateApp {
     startup_visibility: Option<bool>,
     autostart_status: autostart::Status,
     last_autostart_check: Instant,
+    /// Небольшая нативная иконка поверх экрана во время записи (не забирает фокус).
+    recording_hud: crate::hud::RecordingHud,
+    show_recording_hud: bool,
+    /// Момент последнего обновления непустого распознанного текста (для анимации индикатора без привязки к громкости).
+    last_speech_text_at: Instant,
 }
 
 impl Default for TinyDictateApp {
@@ -169,6 +174,9 @@ impl TinyDictateApp {
             startup_visibility,
             autostart_status: autostart::status().unwrap_or(autostart::Status::Off),
             last_autostart_check: Instant::now(),
+            recording_hud: crate::hud::RecordingHud::new(),
+            show_recording_hud: crate::hud::HUD_ENABLED_BY_DEFAULT,
+            last_speech_text_at: Instant::now() - Duration::from_secs(10),
         }
     }
 
@@ -284,6 +292,7 @@ impl TinyDictateApp {
             self.finishing = false;
             self.stop_via_hotkey = via_hotkey;
             self.focus_at_stop = None;
+            self.last_speech_text_at = Instant::now() - Duration::from_secs(10);
         }
     }
 
@@ -291,6 +300,8 @@ impl TinyDictateApp {
         if !self.recording {
             return;
         }
+        // Прячем иконку-индикатор ДО захвата цели вставки, чтобы она никак не могла на неё повлиять.
+        self.recording_hud.hide_now();
         self.stop_via_hotkey = via_hotkey;
         // Запоминаем конкретное поле в фокусе на момент остановки записи (PID + фокусный элемент и окно).
         // Если за время финального распознавания поле, чат, окно или приложение сменится,
@@ -339,8 +350,12 @@ impl TinyDictateApp {
                     self.recording = true;
                     self.finishing = false;
                     self.live_text.clear();
+                    self.last_speech_text_at = Instant::now() - Duration::from_secs(10);
                 }
                 WorkerEvent::LiveText { text } => {
+                    if !text.trim().is_empty() {
+                        self.last_speech_text_at = Instant::now();
+                    }
                     self.live_text = text;
                 }
                 WorkerEvent::Finishing => {
@@ -454,6 +469,15 @@ impl TinyDictateApp {
             self.accessibility_ok = has_accessibility_permission(false);
             self.last_perm_check = Instant::now();
         }
+
+        let show_hud = crate::hud::should_show_hud(self.show_recording_hud, self.recording, self.finishing);
+        let speech_now = show_hud
+            && crate::hud::is_speech_active(
+                self.last_speech_text_at,
+                Instant::now(),
+                Duration::from_millis(crate::hud::SPEECH_HOLD_MS),
+            );
+        self.recording_hud.sync(show_hud, speech_now);
 
         ctx.request_repaint_after(Duration::from_millis(60));
     }
@@ -643,6 +667,9 @@ impl TinyDictateApp {
                 });
             });
 
+            ui.checkbox(&mut self.show_recording_hud, "Показывать иконку записи на экране")
+                .on_hover_text("Небольшой значок по центру экрана только во время записи. Он прозрачен для кликов и не забирает фокус у текстового поля.");
+
             self.draw_autostart_section(ui);
 
             ui.add_space(10.0);
@@ -831,9 +858,22 @@ impl eframe::App for TinyDictateApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw(ui);
+            draw_main_scrollable(ui, |ui| self.draw(ui));
         });
     }
+}
+
+/// Вертикальная прокрутка содержимого главного окна: если окно не растянуто по высоте,
+/// кнопки и нижние блоки (предупреждения, настройки, лицензия) можно пролистать.
+/// Один виджет egui работает и на macOS (трекпад/колесо), и на Windows (колесо/ползунок).
+fn draw_main_scrollable(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    egui::ScrollArea::vertical()
+        .id_salt("main_window_scroll")
+        .auto_shrink([false, false])
+        .show(ui, add_contents)
 }
 
 #[cfg(test)]
@@ -889,5 +929,54 @@ mod tests {
             assert!(avail_right <= width);
             drop(output);
         }
+    }
+
+    #[test]
+    fn main_content_scrolls_vertically_in_small_window() {
+        let ctx = egui::Context::default();
+        let run_frame = |dt: f64, scroll_delta: f32| -> (f32, f32, f32) {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(320.0, 180.0))];
+            if scroll_delta != 0.0 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: egui::vec2(0.0, scroll_delta),
+                    modifiers: egui::Modifiers::default(),
+                    phase: egui::TouchPhase::Move,
+                });
+            }
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0))),
+                events,
+                ..Default::default()
+            };
+            input.time = Some(dt);
+            let mut offset_y = 0.0_f32;
+            let mut content_h = 0.0_f32;
+            let mut inner_h = 0.0_f32;
+            let mut output = ctx.run_ui(input, |root_ui| {
+                let out = draw_main_scrollable(root_ui, |ui| {
+                    ui.add_space(1200.0);
+                });
+                offset_y = out.state.clamped_offset().y;
+                content_h = out.content_size.y;
+                inner_h = out.inner_rect.height();
+            });
+            output.textures_delta.clear();
+            drop(output);
+            (offset_y, content_h, inner_h)
+        };
+
+        let (off0, ch, ih) = run_frame(0.0, 0.0);
+        assert_eq!(off0, 0.0, "в начале прокрутка наверху");
+        assert!(ch > ih, "контент выше маленького окна — скролл нужен и доступен");
+
+        // Колесо мыши вниз + ~15 кадров плавного скролла (как реальная прокрутка в окне).
+        run_frame(0.016, -240.0);
+        let mut off = 0.0;
+        for i in 2..20 {
+            (off, _, _) = run_frame(0.016 * i as f64, 0.0);
+        }
+        assert!(off > 1.0, "после прокрутки колесом мыши контент прокрутился вниз (offset={off})");
     }
 }
