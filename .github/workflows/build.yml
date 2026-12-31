@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: TinyDictate-macOS.zip
           - os: windows-latest
             artifact: TinyDictate-Windows-x64.zip
