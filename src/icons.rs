@@ -12,8 +12,11 @@ pub const APP_ICON_SIZE: u32 = 128;
 pub const TRAY_WIN_SIZE: u32 = 32;
 /// Монохромный шаблон строки меню macOS (альфа — форма символа, RGB не важен).
 pub const TRAY_MAC_SIZE: u32 = 64;
+/// Размер глифа микрофона для кнопки в главном окне (RGBA).
+pub const MIC_GLYPH_SIZE: u32 = 256;
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("assets/app-icon-128.rgba");
+const MIC_GLYPH_RGBA: &[u8] = include_bytes!("assets/mic-glyph-256.rgba");
 #[cfg(any(target_os = "windows", test))]
 const TRAY_WIN_RGBA: &[u8] = include_bytes!("assets/tray-win-32.rgba");
 #[cfg(any(target_os = "macos", test))]
@@ -26,6 +29,11 @@ pub fn window_icon_data() -> egui::IconData {
         width: APP_ICON_SIZE,
         height: APP_ICON_SIZE,
     }
+}
+
+/// RGBA-пиксели глифа микрофона для кнопки записи в окне.
+pub fn mic_glyph_rgba() -> &'static [u8] {
+    MIC_GLYPH_RGBA
 }
 
 /// Пиксели и размер для иконки трея под текущую ОС.
@@ -52,6 +60,7 @@ mod tests {
     #[test]
     fn embedded_icon_buffers_match_declared_sizes() {
         assert_eq!(APP_ICON_RGBA.len(), (APP_ICON_SIZE * APP_ICON_SIZE * 4) as usize);
+        assert_eq!(MIC_GLYPH_RGBA.len(), (MIC_GLYPH_SIZE * MIC_GLYPH_SIZE * 4) as usize);
         assert_eq!(TRAY_WIN_RGBA.len(), (TRAY_WIN_SIZE * TRAY_WIN_SIZE * 4) as usize);
         assert_eq!(TRAY_MAC_RGBA.len(), (TRAY_MAC_SIZE * TRAY_MAC_SIZE * 4) as usize);
 

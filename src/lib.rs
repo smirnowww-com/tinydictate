@@ -22,7 +22,7 @@ pub fn run_gui() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TinyDictate")
-            .with_inner_size([780.0, 680.0])
+            .with_inner_size([880.0, 706.0])
             .with_min_inner_size([680.0, 560.0])
             .with_visible(!start_hidden)
             .with_icon(crate::icons::window_icon_data()),
@@ -33,6 +33,7 @@ pub fn run_gui() -> eframe::Result {
         "TinyDictate",
         options,
         Box::new(|cc| {
+            crate::app::apply_theme(&cc.egui_ctx);
             let win = cc.winit_window().cloned();
             let minimized_reader: std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync> =
                 std::sync::Arc::new(move || win.as_ref().and_then(|w| w.is_minimized()));
